@@ -422,7 +422,18 @@ function choiceOrder(key, n){
   if (!isPermutation(all[key], n)){ all[key] = shuffle(Array.from({length:n}, (_, i) => i)); save(); }
   return all[key];
 }
-function diagOrderKey(mode){ return "diag|" + (mode === "retake" ? "retake" : "first"); }
+function diagOrderKey(mode){
+  if (mode === "retake") return "diag|retake";
+  if (mode === "redo") return "diag|redo" + ((state.j01Redo && state.j01Redo.attempt) || 1);
+  return "diag|first";
+}
+function differentOrder(prev, n){
+  let next = shuffle(Array.from({length:n}, (_, i) => i));
+  if (n < 2) return next;
+  for (let tries = 0; tries < 50 && isPermutation(prev, n) && next.every((v, i) => v === prev[i]); tries++) next = shuffle(Array.from({length:n}, (_, i) => i));
+  if (isPermutation(prev, n) && next.every((v, i) => v === prev[i])) next = next.slice(1).concat(next[0]);
+  return next;
+}
 function practiceOrderKey(suffix){
   const path = player && BY_ID[player.id] && BY_ID[player.id].variants ? player.version : "both";
   return "q|" + (player ? player.id : "") + "|" + path + "|" + suffix;
@@ -519,6 +530,94 @@ function rewardsCardHtml(){
 }
 
 
+
+/* ---------------- redo a session ---------------- */
+function historyStore(){ if (!state.history || typeof state.history !== "object") state.history = {}; if (!state.history.sessions || typeof state.history.sessions !== "object") state.history.sessions = {}; if (!Array.isArray(state.history.j01)) state.history.j01 = []; return state.history; }
+function redos(){ if (!state.redos || typeof state.redos !== "object") state.redos = {}; return state.redos; }
+function sessionAttempt(id, path){ const r = redos()[id + "|" + path]; return r ? r.attempt : 1; }
+function scoredTotalFor(s, path){ return questionTotal(s, path); }
+function redoComplete(id, path){
+  const r = redos()[id + "|" + path];
+  if (!r) return false;
+  const sr = resultsStore().sessions[id + "|" + path];
+  const answered = sr ? Object.keys(sr.items).length : 0;
+  return answered > 0 && (answered >= scoredTotalFor(BY_ID[id], path) || !!r.tickedAfter);
+}
+function resetSessionTimer(id){
+  if (timer.kind && (!timer.forId || timer.forId === id)){ clearInterval(timer.handle); timer = {kind:null, left:0, running:false, handle:null}; }
+}
+function redoSession(id){
+  const s = BY_ID[id];
+  if (!s || sessionLocation(s) !== "webapp" || id === "J01") return;
+  const path = s.variants ? versionOf(s) : "both";
+  const key = id + "|" + path;
+  const R = resultsStore();
+  const H = historyStore();
+  const attempt = sessionAttempt(id, path);
+  if (!H.sessions[key]) H.sessions[key] = [];
+  H.sessions[key].push({attempt, items: R.sessions[key] ? R.sessions[key].items : {}, date: sydneyToday()});
+  R.sessions[key] = {id, path, items:{}};
+  redos()[key] = {attempt: attempt + 1, started: sydneyToday(), tickedAfter: false};
+  // reshuffle this session's choices into a different order
+  const all = choiceOrders();
+  const prefix = "q|" + id + "|" + path + "|";
+  const v = s.variants ? (s.variants[path] || s.variants.full) : s;
+  (v.activities || []).forEach((a, idx) => {
+    const keys = [];
+    if (a.type === "multiple_choice") keys.push([prefix + (a.id || ("a" + idx)), a.choices.length]);
+    if (a.type === "listening") (a.items || []).forEach((it, ii) => keys.push([prefix + (it.id || ("a" + idx + "-" + ii)), it.choices.length]));
+    keys.forEach(([k, n]) => { all[k] = differentOrder(all[k], n); });
+  });
+  resetSessionTimer(id);
+  player = null;
+  save();
+  go("session", {id});
+}
+function startJ01Redo(){
+  if (!state.diagnosticDone) return;
+  const H = historyStore();
+  const attempt = state.j01Redo ? state.j01Redo.attempt : 1;
+  state.j01Redo = {attempt: attempt + 1, started: sydneyToday(), active: true};
+  const all = choiceOrders();
+  DATA.diagnostic.questions.forEach((q, i) => {
+    const prevKey = attempt === 1 ? "diag|first|" + i : "diag|redo" + attempt + "|" + i;
+    const prev = all[prevKey] || all["diag|retake|" + i];
+    all["diag|redo" + (attempt + 1) + "|" + i] = differentOrder(prev, q.choices.length);
+  });
+  state.diagProgress = {mode:"redo", answers: new Array(DATA.diagnostic.questions.length).fill(null), i: 0};
+  resetSessionTimer("J01");
+  save();
+  startDiagnostic("redo");
+}
+function finishJ01Redo(scores){
+  const H = historyStore();
+  const R = resultsStore();
+  if (!state.firstScores && state.scores) state.firstScores = Object.assign({}, state.scores);
+  H.j01.push({scores: state.scores, paths: Object.assign({}, state.paths), incorrect: (R.diagnostic && R.diagnostic.incorrect) || [], date: sydneyToday()});
+  const attempt = state.j01Redo ? state.j01Redo.attempt : 2;
+  state.j01Redo = {attempt, started: state.j01Redo ? state.j01Redo.started : sydneyToday(), active: false, finished: sydneyToday(), scores, reportPending: true};
+  // keep ticked sessions on the path they were done with
+  state.ticked.forEach(id => { const s = BY_ID[id]; if (s && s.variants && !state.tickPaths[id]) state.tickPaths[id] = currentPath(s.track) || "full"; });
+  state.scores = scores;
+  state.originalPaths = state.originalPaths || {};
+  TRACKS.forEach(t => { state.paths[t] = pathForScore(scores[t]); });
+  state.parentOverrides = {};
+  R.j01Redo = {attempt, scores, incorrect: diagIncorrect(diag.answers), answers: diag.answers.slice()};
+  state.attempts = state.attempts || [];
+  state.attempts.push({mode:"redo", attempt, scores});
+}
+let redoAsk = null; // {id}
+function redoConfirmHtml(id){
+  if (!redoAsk || redoAsk.id !== id) return "";
+  let msg;
+  if (id === "J01") msg = "Redo J01? This does not use up the Day 7 retake. Your previous J01 results stay until you finish the redo. When you finish, the new scores set the paths for sessions that are not done yet. Sessions already ticked keep the path they were done with. Other sessions, ticks and premium packs stay the same.";
+  else msg = "Redo " + id + "? This clears only this session's answers, restarts its timer, and shuffles its choices again. Your earlier answers are kept in history. Other sessions, ticks and premium packs stay the same.";
+  return '<div class="note" data-redo-confirm="' + id + '"><p>' + esc(msg) + '</p><div class="row"><button class="btn primary" data-redo-yes="' + id + '">Yes, redo ' + id + '</button><button class="btn" data-redo-no="' + id + '">Cancel</button></div></div>';
+}
+function redoButtonHtml(id){
+  return '<div class="row" style="margin-top:12px"><button class="btn small" data-redo="' + id + '">Redo this session</button></div>' + redoConfirmHtml(id);
+}
+
 /* ---------------- results for Prof X ---------------- */
 const RESULTS_EMAIL = "muddrex-ai+profx@mail.grokbot.com";
 function resultsStore(){ if (!state.results) state.results = {sessions:{}, diagnostic:null, retake:null}; return state.results; }
@@ -598,7 +697,8 @@ function daySessions(day){ return DATA.days.find(d => d.day === day).sessions; }
 function isWebSession(id){ return BY_ID[id].track !== "variety"; }
 function pathsLine(){
   const o = originalPaths();
-  return TRACKS.map(t => t + " " + (state.scores ? state.scores[t] : "-") + "/10 " + pathName(o[t])).join("; ");
+  const fs = state.firstScores || state.scores;
+  return TRACKS.map(t => t + " " + (fs ? fs[t] : "-") + "/10 " + pathName(o[t])).join("; ");
 }
 function currentPathsLine(){
   return TRACKS.map(t => t + " " + pathName(currentPath(t))).join("; ");
@@ -608,12 +708,14 @@ function dayReportKeys(day){
   const R = resultsStore(); const keys = [];
   if (state.diagnosticDone) keys.push("diag");
   if (state.retakeUsed) keys.push("retake");
+  if (state.j01Redo && state.j01Redo.finished) keys.push("j01redo|" + state.j01Redo.attempt);
   daySessions(day).forEach(id => {
     const s = BY_ID[id];
     if (sessionLocation(s) !== "webapp" || id === "J01") return;
     const path = s.variants ? versionOf(s) : "both";
     const sr = R.sessions[id + "|" + path];
-    if (sr) Object.keys(sr.items).forEach(q => keys.push(id + "|" + path + "|" + q));
+    const att = sessionAttempt(id, path);
+    if (sr) Object.keys(sr.items).forEach(q => keys.push(id + "|" + path + "|" + q + (att > 1 ? "|r" + att : "")));
   });
   return keys;
 }
@@ -637,6 +739,14 @@ function resultsText(day, all){
       L.push("Retake wrong (" + bad.length + "): " + (bad.length ? bad.map(x => x.qid + " gave " + x.given + ", correct " + x.correct).join("; ") : "none"));
     }
   }
+  if (state.j01Redo && state.j01Redo.finished && R.j01Redo) {
+    const jk = "j01redo|" + state.j01Redo.attempt;
+    if (all || !inc[jk]) {
+      L.push("J01 redo (attempt " + state.j01Redo.attempt + "): " + TRACKS.map(t => t + " " + state.j01Redo.scores[t] + "/10 " + pathName(pathForScore(state.j01Redo.scores[t]))).join("; "));
+      const bad = R.j01Redo.incorrect || [];
+      L.push("J01 redo wrong (" + bad.length + "): " + (bad.length ? bad.map(x => x.qid + " gave " + x.given + ", correct " + x.correct).join("; ") : "none"));
+    }
+  } else if (state.j01Redo && state.j01Redo.active) L.push("J01 redo: started, not finished yet. Previous J01 results are kept until it is finished.");
   if (state.diagnosticDone) L.push("Current paths: " + currentPathsLine());
   L.push("Progress: " + state.ticked.length + " of 60 sessions done");
   L.push("");
@@ -650,11 +760,20 @@ function resultsText(day, all){
     const path = s.variants ? versionOf(s) : "both";
     const sr = R.sessions[id + "|" + path];
     const ptxt = s.variants ? pathName(path) : "both paths";
-    if (!sr || !Object.keys(sr.items).length) { L.push(id + " " + ptxt + " | " + tick + " | " + scoreText(s, path, sr)); return; }
+    const att = sessionAttempt(id, path);
+    const rtxt = att > 1 ? " | redo attempt " + att : "";
+    const suffix = att > 1 ? "|r" + att : "";
+    if (att > 1 && !redoComplete(id, path)) {
+      const prev = ((historyStore().sessions[id + "|" + path] || []).slice(-1)[0]) || null;
+      const prevText = prev ? scoreText(s, path, {items: prev.items || {}}) : "no answers recorded";
+      L.push(id + " " + ptxt + " | " + tick + " | redo attempt " + att + " started, not finished. Previous attempt: " + prevText);
+      return;
+    }
+    if (!sr || !Object.keys(sr.items).length) { L.push(id + " " + ptxt + " | " + tick + rtxt + " | " + scoreText(s, path, sr)); return; }
     const sm = summarise(sr);
-    const fresh = sm.wrong.filter(q => all || !inc[id + "|" + path + "|" + q]);
+    const fresh = sm.wrong.filter(q => all || !inc[id + "|" + path + "|" + q + suffix]);
     const earlier = sm.wrong.length - fresh.length;
-    L.push(id + " " + ptxt + " | " + tick + " | " + scoreText(s, path, sr));
+    L.push(id + " " + ptxt + " | " + tick + rtxt + " | " + scoreText(s, path, sr));
     if (sm.notAssessed.length) L.push("  not assessed by listening: " + sm.notAssessed.join(", "));
     if (fresh.length) L.push("  wrong: " + fresh.map(q => q + " gave " + sr.items[q].given + ", correct " + sr.items[q].correct).join("; "));
     if (earlier) L.push("  (" + earlier + " earlier wrong answer" + (earlier === 1 ? "" : "s") + " already included)");
@@ -769,6 +888,8 @@ function setTick(id, on){
   const s = BY_ID[id]; if (!s) return;
   if (on && !isTicked(id)){
     state.ticked.push(id);
+    const rk = id + "|" + (s.variants ? (currentPath(s.track) || "full") : "both");
+    if (state.redos && state.redos[rk]) state.redos[rk].tickedAfter = true;
     if (s.variants) state.tickPaths[id] = currentPath(s.track) || "full";
   } else if (!on && isTicked(id)){
     state.ticked = state.ticked.filter(x => x !== id);
@@ -910,7 +1031,7 @@ function renderDiagnostic(){
   const qs = DATA.diagnostic.questions;
   const q = qs[diag.i];
   const answered = diag.answers.filter(a => a != null).length;
-  let h = '<div class="card"><div class="row"><button class="btn small" data-nav="home">← Home</button><span class="muted">J01 · ' + (diag.mode === "retake" ? "Retake" : "Diagnostic") + '</span></div>';
+  let h = '<div class="card"><div class="row"><button class="btn small" data-nav="home">← Home</button><span class="muted">J01 · ' + (diag.mode === "retake" ? "Retake" : diag.mode === "redo" ? "Redo" : "Diagnostic") + '</span></div>';
   h += '<h1>J01 · What do you still remember?</h1>';
   h += '<div class="progress"><div style="width:' + (answered / qs.length * 100) + '%"></div></div>';
   h += '<p class="muted">Question ' + (diag.i + 1) + ' of ' + qs.length + ' · ' + TRACK_NAMES[q.topic] + ' · ' + answered + ' answered</p>';
@@ -934,7 +1055,9 @@ function scoreDiag(answers){
 function finishDiagnostic(){
   const scores = scoreDiag(diag.answers);
   state.attempts = state.attempts || [];
-  if (diag.mode === "retake"){
+  if (diag.mode === "redo"){
+    finishJ01Redo(scores);
+  } else if (diag.mode === "retake"){
     state.retakeUsed = true;
     state.retakeScores = scores;
     TRACKS.forEach(t => {
@@ -1049,7 +1172,7 @@ function renderResultsView(){
     const o = originalPaths();
     h += '<table class="paths"><thead><tr><th>Topic</th><th>J01 score</th><th>Path from J01</th>' + (state.retakeUsed ? '<th>Retake score</th>' : '') + '<th>Current path</th></tr></thead><tbody>';
     TRACKS.forEach(t => {
-      h += '<tr data-topic="' + t + '"><td>' + TRACK_NAMES[t] + '</td><td>' + state.scores[t] + ' / 10</td><td>' + esc(pathName(o[t])) + '</td>' + (state.retakeUsed && state.retakeScores ? '<td>' + state.retakeScores[t] + ' / 10</td>' : '') + '<td>' + esc(pathName(currentPath(t))) + (state.parentOverrides[t] ? ' <span class="chip">parent set</span>' : '') + '</td></tr>';
+      h += '<tr data-topic="' + t + '"><td>' + TRACK_NAMES[t] + '</td><td>' + (state.firstScores ? state.firstScores[t] : state.scores[t]) + ' / 10</td><td>' + esc(pathName(o[t])) + '</td>' + (state.retakeUsed && state.retakeScores ? '<td>' + state.retakeScores[t] + ' / 10</td>' : '') + '<td>' + esc(pathName(currentPath(t))) + (state.parentOverrides[t] ? ' <span class="chip">parent set</span>' : '') + '</td></tr>';
     });
     h += '</tbody></table>';
   } else h += '<p>J01 is not done yet.</p>';
@@ -1237,6 +1360,8 @@ function renderSession(){
     let h = '<div class="card"><div class="row"><button class="btn small" data-nav="days">← Days</button></div><h1>J01 · ' + esc(s.title) + '</h1><p>' + esc(s.focus) + '</p>';
     if (!state.diagnosticDone) h += '<button class="btn primary big" data-start-diag="first">' + (state.diagProgress ? "Continue" : "Start") + ' the diagnostic</button>';
     else { h += '<p>J01 is done.</p>' + pathsTableHtml(false); if (retakeAvailable()) h += '<button class="btn teal" data-start-diag="retake">Start J01 retake</button>'; }
+    if (state.diagnosticDone) h += redoButtonHtml("J01");
+    else if (redoAsk && redoAsk.id === "J01") redoAsk = null;
     h += tickHtml("J01") + afterSessionHtml("J01") + '</div>';
     return h;
   }
@@ -1277,6 +1402,7 @@ function renderSession(){
     h += '<p class="small muted">Tick this session yourself after 20 minutes. Duolingo does not tick it for you.</p></div>';
   }
   player.acts.forEach((st, i) => { h += activityHtml(st, i); });
+  if (sessionLocation(s) === "webapp") h += redoButtonHtml(id);
   h += tickHtml(id);
   h += afterSessionHtml(id);
   h += '<div class="row" style="margin-top:12px">' + (pos > 0 ? '<button class="btn" data-open="' + ORDER[pos-1] + '">← ' + ORDER[pos-1] + '</button>' : '') + (pos < ORDER.length - 1 ? '<button class="btn" data-open="' + ORDER[pos+1] + '">' + ORDER[pos+1] + ' →</button>' : '') + '</div>';
@@ -1295,6 +1421,13 @@ document.addEventListener("click", function(ev){
   if (!t) return;
   if (t.dataset.nav){ go(t.dataset.nav); return; }
   if (t.dataset.open){ const id = t.dataset.open; if (id === "J01" && !state.diagnosticDone){ startDiagnostic("first"); return; } player = null; go("session", {id}); return; }
+  if (t.dataset.redo){ redoAsk = {id: t.dataset.redo}; rerenderKeepScroll(); return; }
+  if (t.dataset.redoNo){ redoAsk = null; rerenderKeepScroll(); return; }
+  if (t.dataset.redoYes){
+    const id = t.dataset.redoYes; redoAsk = null;
+    if (id === "J01") startJ01Redo(); else redoSession(id);
+    return;
+  }
   if (t.dataset.tick){ const id = t.dataset.tick; setTick(id, !isTicked(id)); if (view.name === "results") { rerenderKeepScroll(); } else rerenderKeepScroll(); return; }
   if (t.dataset.startDiag){
     const mode = t.dataset.startDiag;
@@ -1433,6 +1566,8 @@ if (!state.diagnosticDone){
   else { diag = {mode:"first", answers:new Array(DATA.diagnostic.questions.length).fill(null), i:0}; go("diagnostic"); }
 } else if (state.diagProgress && state.diagProgress.mode === "retake" && !state.retakeUsed){
   startDiagnostic("retake");
+} else if (state.diagProgress && state.diagProgress.mode === "redo" && state.diagnosticDone){
+  startDiagnostic("redo");
 } else go("home");
 })();
 </script>
