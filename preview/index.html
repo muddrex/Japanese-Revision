@@ -414,6 +414,19 @@ function listeningBanner(){
 /* ---------------- helpers ---------------- */
 const app = document.getElementById("app");
 let view = {name:"home"};
+// Stable shuffled order of choices. The order is saved so it stays the same while answering, going back, or reloading.
+function choiceOrders(){ if (!state.choiceOrders || typeof state.choiceOrders !== "object") state.choiceOrders = {}; return state.choiceOrders; }
+function isPermutation(o, n){ return Array.isArray(o) && o.length === n && o.every(i => Number.isInteger(i) && i >= 0 && i < n) && new Set(o).size === n; }
+function choiceOrder(key, n){
+  const all = choiceOrders();
+  if (!isPermutation(all[key], n)){ all[key] = shuffle(Array.from({length:n}, (_, i) => i)); save(); }
+  return all[key];
+}
+function diagOrderKey(mode){ return "diag|" + (mode === "retake" ? "retake" : "first"); }
+function practiceOrderKey(suffix){
+  const path = player && BY_ID[player.id] && BY_ID[player.id].variants ? player.version : "both";
+  return "q|" + (player ? player.id : "") + "|" + path + "|" + suffix;
+}
 function shuffle(a){ a = a.slice(); for (let i=a.length-1;i>0;i--){ const j = Math.floor(Math.random()*(i+1)); [a[i],a[j]]=[a[j],a[i]]; } return a; }
 function pathChip(s){
   if (!s.variants) return '<span class="chip">' + esc(s.label || "") + '</span>';
@@ -887,7 +900,9 @@ let diag = null;
 function startDiagnostic(mode){
   const saved = state.diagProgress;
   if (saved && saved.mode === mode && Array.isArray(saved.answers)) diag = {mode, answers: saved.answers.slice(), i: saved.i || 0};
-  else diag = {mode, answers: new Array(DATA.diagnostic.questions.length).fill(null), i: 0};
+  else {
+    diag = {mode, answers: new Array(DATA.diagnostic.questions.length).fill(null), i: 0};
+  }
   go("diagnostic");
 }
 function renderDiagnostic(){
@@ -900,7 +915,8 @@ function renderDiagnostic(){
   h += '<div class="progress"><div style="width:' + (answered / qs.length * 100) + '%"></div></div>';
   h += '<p class="muted">Question ' + (diag.i + 1) + ' of ' + qs.length + ' · ' + TRACK_NAMES[q.topic] + ' · ' + answered + ' answered</p>';
   h += '<div class="prompt" id="diag-prompt">' + jt(q.prompt) + '</div><div class="choices">';
-  q.choices.forEach((c, ci) => {
+  choiceOrder(diagOrderKey(diag.mode) + "|" + diag.i, q.choices.length).forEach(ci => {
+    const c = q.choices[ci];
     h += '<button class="choice' + (diag.answers[diag.i] === c ? " sel" : "") + '" data-diag-choice="' + ci + '">' + jt(c) + '</button>';
   });
   h += '</div><div class="row" style="margin-top:12px"><button class="btn" data-diag-prev' + (diag.i === 0 ? " disabled" : "") + '>← Back</button>';
@@ -1140,7 +1156,8 @@ function activityHtml(st, idx){
   if (a.type === "multiple_choice"){
     h += '<div class="prompt">' + jt(a.prompt) + '</div><div class="choices">';
     const seen = new Set();
-    a.choices.forEach((c, ci) => {
+    choiceOrder(practiceOrderKey((a.id || ("a" + idx))), a.choices.length).forEach(ci => {
+      const c = a.choices[ci];
       if (seen.has(c)) return; seen.add(c);
       let cls = "";
       if (st.checked){ if (c === a.answer) cls = " correct"; else if (c === st.sel) cls = " wrong"; }
@@ -1157,7 +1174,8 @@ function activityHtml(st, idx){
       if (ist.note) h += noVoiceNote(it.speak);
       h += '<div class="choices" style="margin-top:8px">';
       const seen = new Set();
-      it.choices.forEach((c, ci) => {
+      choiceOrder(practiceOrderKey(it.id || ("a" + idx + "-" + ii)), it.choices.length).forEach(ci => {
+        const c = it.choices[ci];
         if (seen.has(c)) return; seen.add(c);
         let cls = "";
         if (ist.checked){ if (c === it.answer) cls = " correct"; else if (c === ist.sel) cls = " wrong"; }
