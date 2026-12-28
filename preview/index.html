@@ -127,12 +127,17 @@ html, body{max-width:100%;overflow-x:hidden}
 table{table-layout:auto}
 th, td{overflow-wrap:anywhere;word-break:break-word}
 .paths select{max-width:100%}
+
+/* overall progress bar */
+.progress-block{margin:12px 0 4px}
+.progress-label{margin-bottom:6px;font-size:16px}
+.progress-track{height:18px;background:#e5e7eb;border-radius:999px;overflow:hidden;border:1px solid #d1d5db}
+.progress-fill{height:100%;background:#16a34a;border-radius:999px;transition:width .2s}
 </style>
 </head>
 <body>
 <header class="top">
   <div class="brand">Cedric · Japanese revision</div>
-  <span class="xp-pill" id="xp-pill">0 XP</span>
   <span class="done-pill" id="done-pill">0 / 60 done</span>
   <label class="romaji-toggle"><input type="checkbox" id="romaji-check"> Romaji</label>
 </header>
@@ -156,7 +161,6 @@ const DATA = JSON.parse(document.getElementById("content-data").textContent);
 const KEY = "cedric-japanese-app-v1";
 const TRACKS = ["hiragana","greetings","age","nationality"];
 const TRACK_NAMES = {hiragana:"Hiragana", greetings:"Greetings and introductions", age:"Numbers, age and phone numbers", nationality:"Where you live and nationality", diagnostic:"Diagnostic", variety:"Duolingo"};
-const XP_EACH = 20;
 const SESSIONS = DATA.sessions;
 const BY_ID = {}; SESSIONS.forEach(s => BY_ID[s.id] = s);
 const ORDER = []; DATA.days.forEach(d => d.sessions.forEach(id => ORDER.push(id)));
@@ -206,11 +210,18 @@ let state = load();
 function save(){
   const out = Object.assign({}, state._saved || {});
   Object.keys(state).forEach(k => { if (k[0] !== "_") out[k] = state[k]; });
-  out.xp = xp();
   try { localStorage.setItem(KEY, JSON.stringify(out)); state._saved = out; storageOK = true; }
   catch(e){ storageOK = false; }
 }
-function xp(){ return XP_EACH * state.ticked.length; }
+// Overall progress: ticked sessions out of 60.
+function progressHtml(where){
+  const done = state.ticked.length, total = ORDER.length;
+  const pct = Math.round(done * 100 / total);
+  return '<div class="progress-block" data-progress="' + where + '">' +
+    '<div class="progress-label"><b>' + done + ' of ' + total + ' sessions done (' + pct + '%)</b></div>' +
+    '<div class="progress-track" role="progressbar" aria-label="Overall progress" aria-valuemin="0" aria-valuemax="' + total + '" aria-valuenow="' + done + '" aria-valuetext="' + done + ' of ' + total + ' sessions done"><div class="progress-fill" style="width:' + (done * 100 / total) + '%"></div></div>' +
+    '</div>';
+}
 function isTicked(id){ return state.ticked.indexOf(id) >= 0; }
 
 /* ---------------- paths ---------------- */
@@ -614,7 +625,7 @@ function resultsText(day, all){
     }
   }
   if (state.diagnosticDone) L.push("Current paths: " + currentPathsLine());
-  L.push("XP " + xp() + " | ticked " + state.ticked.length + "/60");
+  L.push("Progress: " + state.ticked.length + " of 60 sessions done");
   L.push("");
   daySessions(day).forEach(id => {
     const s = BY_ID[id];
@@ -659,7 +670,7 @@ function sendBoxHtml(day, prompt){
     '<button class="btn small" data-download-results="' + day + '">Download results</button>' +
     '<button class="btn small" data-mark-included="' + day + '">Mark as included in a report</button></div>';
   if (marked) h += '<p class="small muted">Results for this day were included in a report on ' + esc(marked) + '. Opening the email does not confirm it was sent.</p>';
-  h += '<p class="small muted">This opens an email to Prof X with the results filled in. Press Send yourself. If the email does not open, copy the results or download them. Sending is optional and does not affect XP or the premium pack.</p>';
+  h += '<p class="small muted">This opens an email to Prof X with the results filled in. Press Send yourself. If the email does not open, copy the results or download them. Sending is optional and does not affect your progress or the premium pack.</p>';
   h += '<label class="small"><input type="checkbox" data-results-all' + (view.resultsAll ? " checked" : "") + '> Include results already included earlier</label>';
   h += '<details><summary class="small">Preview results</summary><pre class="results-pre" data-results-text="' + day + '">' + esc(resultsText(day, !!view.resultsAll)) + '</pre></details>';
   return h + '</div>';
@@ -726,7 +737,7 @@ function afterSessionHtml(id){
     if (next) items.push('Go to the next session. <button class="btn small" data-open="' + next + '">Open ' + next + '</button>');
   }
   return '<div class="after" id="after-session" data-location="' + loc + '"><h3>After this session</h3><ol>' + items.map(x => '<li>' + x + '</li>').join("") + '</ol>' +
-    (last ? '<p class="small muted">Sending results is optional. It does not affect XP or the premium pack.</p>' : '') + '</div>';
+    (last ? '<p class="small muted">Sending results is optional. It does not affect your progress or the premium pack.</p>' : '') + '</div>';
 }
 function scoreLineHtml(id){
   const s = BY_ID[id];
@@ -756,7 +767,7 @@ function setTick(id, on){
 
 /* ---------------- rendering ---------------- */
 function renderHeader(){
-  document.getElementById("xp-pill").textContent = xp() + " XP";
+  
   document.getElementById("done-pill").textContent = state.ticked.length + " / 60 done";
   const rt = document.getElementById("romaji-check");
   rt.checked = romajiOn();
@@ -777,7 +788,7 @@ function sessionRowHtml(id, compact){
 }
 function renderSide(){
   const side = document.getElementById("side");
-  let h = '<div class="card"><h2>Quest board</h2><p class="small muted">' + state.ticked.length + ' of 60 ticked · ' + xp() + ' XP</p>';
+  let h = '<div class="card"><h2>Quest board</h2><p class="small muted">' + state.ticked.length + ' of 60 sessions done</p>' + progressHtml("side");
   DATA.days.forEach(d => {
     h += '<div class="small" style="margin-top:8px"><b>Study Day ' + d.day + '</b> · ' + esc(d.priority) + '</div>';
     d.sessions.forEach(id => { h += sessionRowHtml(id, true); });
@@ -831,8 +842,9 @@ function pathsTableHtml(editable){
 
 function renderHome(){
   let h = '<div class="card"><h1>Hi Cedric! 日本語の復習</h1><p class="muted">Japanese revision · 15 study days · 4 sessions of 20 minutes a day · 5-minute break between sessions</p>';
-  h += '<div class="stats"><div class="stat"><div class="n" id="home-xp">' + xp() + '</div><div>XP (20 per ticked session)</div></div>' +
+  h += '<div class="stats"><div class="stat"><div class="n" id="home-done-pct">' + Math.round(state.ticked.length * 100 / ORDER.length) + '%</div><div>of all sessions done</div></div>' +
        '<div class="stat"><div class="n" id="home-done">' + state.ticked.length + ' / 60</div><div>sessions done</div></div></div>';
+  h += progressHtml("home");
   const nx = nextUnticked();
   if (!state.diagnosticDone){
     h += '<div class="info"><b>Start with J01</b>, a quick check of what you remember. Your score for each topic chooses its path.</div>';
@@ -846,14 +858,14 @@ function renderHome(){
   h += '</div>';
   h += '<div class="card"><h2>Topic paths</h2>' + pathsTableHtml(false);
   if (state.diagnosticDone){
-    h += '<details style="margin-top:10px"><summary style="min-height:44px;padding:8px 0;font-weight:600">Parent: change a path</summary><p class="small muted">A parent can change any topic\'s path here. Ticked sessions keep the version they were done with, and XP does not change.</p>' + pathsTableHtml(true) + '</details>';
+    h += '<details style="margin-top:10px"><summary style="min-height:44px;padding:8px 0;font-weight:600">Parent: change a path</summary><p class="small muted">A parent can change any topic\'s path here. Ticked sessions keep the version they were done with, and your progress counts ticked sessions.</p>' + pathsTableHtml(true) + '</details>';
   }
   if (currentPath("hiragana") === "full") h += '<p class="small muted">Hiragana is on full revision, so romaji is shown under Japanese lines. Use the Romaji switch at the top to hide it.</p>';
   h += '</div>';
   h += retakeCardHtml();
   h += rewardsCardHtml();
   h += resultsCardHtml();
-  h += '<div class="card"><h2>How it works</h2><ul><li>Each session is 20 minutes, then a 5-minute break.</li><li>Tick a session when you finish it: 20 XP each, 1200 XP for all 60.</li><li>Duolingo sessions (V01–V15): 20 minutes of Duolingo Japanese, then tick it yourself.</li><li>No streaks and no penalties. Unticking a session only removes its 20 XP.</li></ul></div>';
+  h += '<div class="card"><h2>How it works</h2><ul><li>Each session is 20 minutes, then a 5-minute break.</li><li>Tick a session when you finish it. The progress bar shows how many of the 60 sessions are done.</li><li>Duolingo sessions (V01–V15): 20 minutes of Duolingo Japanese, then tick it yourself.</li><li>No streaks and no penalties. Unticking a session only removes it from your progress.</li></ul></div>';
   return h;
 }
 function retakeCardHtml(){
@@ -863,7 +875,7 @@ function retakeCardHtml(){
     h += '<p>The retake has been used.</p>';
     if (state.retakeScores){ h += '<p>Retake scores: ' + TRACKS.map(t => TRACK_NAMES[t] + " " + state.retakeScores[t] + "/10").join(" · ") + '</p>'; }
   } else if (retakeAvailable()){
-    h += '<p>Study Day 7 is finished. You can do J01 once more. A topic that moves from full revision to 8/10 or more switches to short revision for its remaining sessions. No topic switches back, and XP stays the same.</p><button class="btn teal" data-start-diag="retake">Start J01 retake</button>';
+    h += '<p>Study Day 7 is finished. You can do J01 once more. A topic that moves from full revision to 8/10 or more switches to short revision for its remaining sessions. No topic switches back, and your progress stays the same.</p><button class="btn teal" data-start-diag="retake">Start J01 retake</button>';
   } else {
     h += '<p class="muted">You can do J01 once more at the end of Study Day 7, when A05, N01, N02 and V07 are ticked.</p>';
   }
@@ -941,9 +953,9 @@ function renderResults(){
   });
   h += '</tbody></table>';
   h += '<p class="small muted">8, 9 or 10: short revision of that topic, then the next topics. 0 to 7: full revision. Each topic is decided on its own.</p>';
-  if (view.mode === "retake") h += '<p>Topics that were on full revision and scored 8 or more now use short revision for their remaining sessions. Nothing switches back, and XP stays at ' + xp() + '.</p>';
+  if (view.mode === "retake") h += '<p>Topics that were on full revision and scored 8 or more now use short revision for their remaining sessions. Nothing switches back, and your progress stays the same.</p>';
   h += '<h3>Parent: change a path if needed</h3>' + pathsTableHtml(true);
-  if (!isTicked("J01") && view.mode !== "retake") h += '<div style="margin-top:12px"><button class="tickbox" data-tick="J01" aria-pressed="false"><span class="box"></span>Tick J01 as done (+20 XP)</button></div>';
+  if (!isTicked("J01") && view.mode !== "retake") h += '<div style="margin-top:12px"><button class="tickbox" data-tick="J01" aria-pressed="false"><span class="box"></span>Tick J01 as done</button></div>';
   const nx = nextUnticked();
   h += '<div class="row" style="margin-top:12px"><button class="btn" data-nav="home">Home</button>' + (nx ? '<button class="btn primary" data-open="' + nx + '">Go to ' + nx + '</button>' : '') + '</div></div>';
   return h;
@@ -978,9 +990,10 @@ function questRowHtml(id){
 }
 function renderChecklist(){
   let h = '<div class="card" id="quest-board"><h1>Cedric – Japanese Quest Board</h1>';
+  h += progressHtml("board");
   h += '<p class="muted">15 undated study days, 4 sessions of 20 minutes. J01 sets each topic to a short path or a full revision path. Speaking practice builds to a short oral self-introduction. Ticks stay in this browser on this device.</p>';
   h += '<h2>How to play</h2><ul>' +
-    '<li><b>' + xp() + ' XP</b> · ' + state.ticked.length + ' of 60 sessions ticked · 20 XP each</li>' +
+    
     '<li>15 study days, plus 6 buffer days across three weeks. No calendar dates.</li>' +
     '<li>20 minutes, then a 5-minute break. No streaks and no penalties.</li>' +
     '<li>Start with J01. Score hiragana, greetings and introductions, numbers/age/phone numbers, and where you live/nationality out of 10.</li>' +
@@ -992,7 +1005,7 @@ function renderChecklist(){
   h += '<p class="row"><a href="https://www.duolingo.com/" target="_blank" rel="noopener">Duolingo</a></p></div>';
   h += '<div class="card"><h2>J01 paths</h2><p>8 or more selects the short path. 7 or less selects full revision.</p>' + pathsTableHtml(false);
   if (state.diagnosticDone) h += '<details style="margin-top:10px"><summary style="min-height:44px;padding:8px 0;font-weight:600">Parent: change a path</summary>' + pathsTableHtml(true) + '</details>';
-  h += '<div class="info"><b>Day 7 retake:</b> You can do J01 once more at the end of Study Day 7. If a topic moves from 0–7 to 8–10, switch that path. It does not switch back, and XP stays.</div></div>';
+  h += '<div class="info"><b>Day 7 retake:</b> You can do J01 once more at the end of Study Day 7. If a topic moves from 0–7 to 8–10, switch that path. It does not switch back, and your progress stays the same.</div></div>';
   h += '<div class="card"><h2>What each path covers</h2><table><thead><tr><th>Topic</th><th>8–10 short revision</th><th>8–10 next topics</th><th>0–7</th></tr></thead><tbody>' +
     '<tr><td>Hiragana</td><td>H01–H04</td><td>H05–H09 dakuten and small kana; H10–H14 katakana</td><td>H01–H14 hiragana revision</td></tr>' +
     '<tr><td>Greetings and introductions</td><td>G01–G03</td><td>G04–G08 family; G09–G12 basic particles</td><td>G01–G12 greetings and introductions</td></tr>' +
@@ -1014,7 +1027,7 @@ function renderChecklist(){
 /* progress and results view */
 function renderResultsView(){
   const R = resultsStore();
-  let h = '<div class="card"><h1>Progress and results</h1><p><b>' + xp() + ' XP</b> · ' + state.ticked.length + ' of 60 sessions ticked.</p>';
+  let h = '<div class="card"><h1>Progress and results</h1><p>' + state.ticked.length + ' of 60 sessions done.</p>' + progressHtml("results");
   h += '<h2>Diagnostic</h2>';
   if (state.diagnosticDone && state.scores) {
     const o = originalPaths();
@@ -1253,7 +1266,7 @@ function renderSession(){
 }
 function tickHtml(id){
   const on = isTicked(id);
-  return '<div style="margin-top:14px"><button class="tickbox' + (on ? " on" : "") + '" data-tick="' + id + '" aria-pressed="' + on + '"><span class="box">' + (on ? "✓" : "") + '</span>' + (on ? id + " ticked · tap to untick" : "Tick " + id + " when the 20 minutes is done (+20 XP)") + '</button>' +
+  return '<div style="margin-top:14px"><button class="tickbox' + (on ? " on" : "") + '" data-tick="' + id + '" aria-pressed="' + on + '"><span class="box">' + (on ? "✓" : "") + '</span>' + (on ? id + " ticked · tap to untick" : "Tick " + id + " when the 20 minutes is done") + '</button>' +
     (on ? '<div class="row" style="margin-top:8px"><button class="btn small" data-timer="break">Start 5-minute break</button></div>' : '') + '</div>';
 }
 function rerenderKeepScroll(){ const y = window.scrollY; render(); window.scrollTo(0, y); }
