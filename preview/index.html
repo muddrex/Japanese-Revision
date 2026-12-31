@@ -373,7 +373,7 @@ const JA_RE = /[\u3040-\u30ff]/;
 function esc(s){ return String(s == null ? "" : s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
 // Render text; Japanese runs get lang=ja and a romaji line underneath.
 // hideRomaji: use for tested questions, so the reading aid cannot give the answer away.
-function jt(text, hideRomaji){
+function jt(text, hideRomaji, particleHa){
   text = String(text == null ? "" : text);
   if (!JA_RE.test(text)) return esc(text);
   const parts = text.split(/(\s+)/);
@@ -385,7 +385,8 @@ function jt(text, hideRomaji){
     // separate leading/trailing punctuation
     const m = /^([（(「]*)(.*?)([。、？！?!.,;:）)」]*)$/.exec(p);
     const lead = m[1], core = m[2], tail = m[3];
-    const rom = hideRomaji ? "" : romanizeToken(core.replace(/＿/g, ""));
+    const tok = core.replace(/＿/g, "");
+    const rom = hideRomaji ? "" : (particleHa && tok === "は" ? "wa" : particleHa && tok === "を" ? "o" : romanizeToken(tok));
     html += esc(lead) + '<span class="jt" lang="ja"><span class="jk">' + esc(core) + '</span>' + (rom ? '<span class="romaji-line" lang="ja-Latn">' + esc(rom) + '</span>' : '') + '</span>' + esc(tail);
   });
   return html;
@@ -599,6 +600,7 @@ function redoSession(id){
     if (a.type === "listening") (a.items || []).forEach((it, ii) => keys.push([prefix + (it.id || ("a" + idx + "-" + ii)), it.choices.length]));
     keys.forEach(([k, n]) => { all[k] = differentOrder(all[k], n); });
   });
+  if (state.activityView) delete state.activityView[key];
   delete redoDates()[key];
   resetSessionTimer(id);
   player = null;
@@ -999,7 +1001,7 @@ function sessionRowHtml(id, compact){
   const on = isTicked(id);
   return '<div class="sess' + (on ? " done" : "") + '" data-sess="' + id + '">' +
     '<button class="mini-tick' + (on ? " on" : "") + '" data-tick="' + id + '" aria-pressed="' + on + '" aria-label="' + (on ? "Untick " : "Tick ") + id + '">' + (on ? "✓" : "") + '</button>' +
-    '<button class="open" data-open="' + id + '"><span class="sid">' + id + '</span> ' + jt(sessionTitle(s), compact && hideSideRomaji()) + (compact ? "" : " " + pathChip(s)) + '</button></div>';
+    '<button class="open" data-open="' + id + '"><span class="sid">' + id + '</span> ' + jt(displaySessionTitle(s), compact && hideSideRomaji()) + (compact ? "" : " " + pathChip(s)) + '</button></div>';
 }
 function hideSideRomaji(){
   if (view.name === "session" || view.name === "diagnostic") return true;
@@ -1059,8 +1061,6 @@ function pathsTableHtml(editable){
 
 function renderHome(){
   let h = '<div class="card"><h1>Hi Cedric! 日本語の復習</h1><p class="muted">Japanese revision · work on a session whenever you have time · 5-minute break between sessions</p>';
-  h += '<div class="stats"><div class="stat"><div class="n" id="home-done-pct">' + Math.round(state.ticked.length * 100 / ORDER.length) + '%</div><div>of all sessions done</div></div>' +
-       '<div class="stat"><div class="n" id="home-done">' + state.ticked.length + ' / 60</div><div>sessions done</div></div></div>';
   h += progressHtml("home");
   const nx = nextUnticked();
   if (!state.diagnosticDone){
@@ -1077,7 +1077,9 @@ function renderHome(){
   if (state.diagnosticDone){
     h += '<details style="margin-top:10px"><summary style="min-height:44px;padding:8px 0;font-weight:600">Parent: change a path</summary><p class="small muted">A parent can change any topic\'s path here. Ticked sessions keep the version they were done with, and your progress counts ticked sessions.</p>' + pathsTableHtml(true) + '</details>';
   }
-  if (currentPath("hiragana") === "full") h += '<p class="small muted">Hiragana is on full revision, so romaji is shown under Japanese lines. Use the Romaji switch at the top to hide it.</p>';
+  if (currentPath("hiragana") === "full") h += '<p class="small muted" id="home-romaji-note">' + (romajiOn()
+    ? 'Romaji is on. It appears as a reading aid in lessons, Reference and answer feedback, but not on questions you are answering. Use the Romaji switch at the top to hide it.'
+    : 'Romaji is off. Use the Romaji switch at the top to show it as a reading aid.') + '</p>';
   h += '</div>';
   h += retakeCardHtml();
   h += rewardsCardHtml();
@@ -1124,8 +1126,8 @@ function renderDiagnostic(){
     const c = q.choices[ci];
     h += '<button class="choice' + (diag.answers[diag.i] === c ? " sel" : "") + '" data-diag-choice="' + ci + '">' + qjt(c) + '</button>';
   });
-  h += '</div><div class="row" style="margin-top:12px"><button class="btn" data-diag-prev' + (diag.i === 0 ? " disabled" : "") + '>← Back</button>';
-  if (diag.i < qs.length - 1) h += '<button class="btn primary" data-diag-next>Next →</button>';
+  h += '</div>' + (diag.i < qs.length - 1 && diag.answers[diag.i] == null ? '<p class="small muted">Choose an answer to move to the next question.</p>' : '') + '<div class="row" style="margin-top:12px"><button class="btn" data-diag-prev' + (diag.i === 0 ? " disabled" : "") + '>← Back</button>';
+  if (diag.i < qs.length - 1 && diag.answers[diag.i] != null) h += '<button class="btn primary" data-diag-next>Next →</button>';
   h += '<button class="btn teal" data-diag-finish' + (answered < qs.length ? " disabled" : "") + '>See my results</button></div>';
   if (answered < qs.length) h += '<p class="small muted">Answer all ' + qs.length + ' questions to see results. Guessing is fine; the score only chooses the path.</p>';
   h += '</div>';
@@ -1206,11 +1208,11 @@ function questRowHtml(id){
   const s = BY_ID[id]; const on = isTicked(id);
   let ver;
   if (!s.variants) ver = '<span class="chip">' + (s.track === "variety" ? "Duolingo · both paths" : "Both paths") + '</span>';
-  else if (!currentPath(s.track) && !(on && state.tickPaths[id])) ver = '<span class="small">Set by J01. Path A: ' + jt(s.variants.full.title) + ' · Path B: ' + jt(s.variants.short_next.title) + '</span>';
+  else if (!currentPath(s.track) && !(on && state.tickPaths[id])) ver = '<span class="small">Set by J01. Path A: ' + jt((SAFE_SESSION_TITLES[s.id + "|full"] && (s.variants.full.activities || []).some(a => a.type === "sentence_build" && revealsSentence(s.variants.full.title, a))) ? SAFE_SESSION_TITLES[s.id + "|full"] : s.variants.full.title) + ' · Path B: ' + jt((SAFE_SESSION_TITLES[s.id + "|short_next"] && (s.variants.short_next.activities || []).some(a => a.type === "sentence_build" && revealsSentence(s.variants.short_next.title, a))) ? SAFE_SESSION_TITLES[s.id + "|short_next"] : s.variants.short_next.title) + '</span>';
   else ver = pathChip(s);
   return '<div class="sess' + (on ? " done" : "") + '" data-sess="' + id + '">' +
     '<button class="mini-tick' + (on ? " on" : "") + '" data-tick="' + id + '" aria-pressed="' + on + '" aria-label="' + (on ? "Untick " : "Tick ") + id + '">' + (on ? "✓" : "") + '</button>' +
-    '<button class="open" data-open="' + id + '"><span class="sid">' + id + '</span> ' + jt(sessionTitle(s)) + '<br>' + ver + (on ? ' <span class="small muted">Done</span>' : ' <span class="small muted">Tick when the 20 minutes is done</span>') + '</button></div>';
+    '<button class="open" data-open="' + id + '"><span class="sid">' + id + '</span> ' + jt(displaySessionTitle(s)) + '<br>' + ver + (on ? ' <span class="small muted">Done</span>' : ' <span class="small muted">Tick when the 20 minutes is done</span>') + '</button></div>';
 }
 function renderChecklist(){
   let h = '<div class="card" id="quest-board"><h1>Cedric – Japanese Quest Board</h1>';
@@ -1245,6 +1247,109 @@ function renderChecklist(){
   return h;
 }
 /* progress and results view */
+/* Map recorded question IDs to activities, for readable results and restoring saved answers. */
+function questionCatalog(s, path){
+  const out = Object.create(null);
+  const v = s.variants ? (s.variants[path] || s.variants.full) : s;
+  (v.activities || []).forEach((a, idx) => {
+    const fb = n => s.id + "-" + pcode(path) + "-" + (idx + 1) + "-" + n;
+    const put = (id, n, item) => { if (!out[id]) out[id] = {a, idx, n, item}; };
+    if (a.type === "multiple_choice" || a.type === "sentence_build") put(a.id || fb(1), 0, a);
+    else if (a.type === "listening") (a.items || []).forEach((it, ii) => put(it.id || fb(ii + 1), ii, it));
+    else if (a.type === "match") (a.pairs || []).forEach((pair, pi) => put(pair.id || fb(pi + 1), pi, pair));
+  });
+  return out;
+}
+function questionId(s, path, idx, n){
+  const v = s.variants ? (s.variants[path] || s.variants.full) : s;
+  const a = v.activities[idx];
+  const item = a.type === "listening" ? a.items[n] : a.type === "match" ? a.pairs[n] : a;
+  return item.id || (s.id + "-" + pcode(path) + "-" + (idx + 1) + "-" + (n + 1));
+}
+function questionLabel(s, path, qid){
+  let q = questionCatalog(s, path)[qid];
+  if (!q && s.variants){
+    for (const other of Object.keys(s.variants)){
+      q = questionCatalog(s, other)[qid];
+      if (q) break;
+    }
+  }
+  if (!q) return "Practise this question again";
+  if (q.a.type === "match") return "Match: " + q.item.left;
+  if (q.a.type === "listening") return "Listening, item " + (q.n + 1);
+  if (q.a.type === "sentence_build") return "Sentence build: " + String(q.a.prompt || "Build the sentence.").replace(/^(Build|Put in order|Answer):\s*/i, "");
+  return "Choose: " + q.a.prompt;
+}
+
+/* Hide finished sentences before the puzzle is completed. Content itself is not changed. */
+function sentenceNorm(x){ return String(x == null ? "" : x).normalize("NFKC").replace(/[\s。、？！?!.,;:「」（）()]/g, ""); }
+function revealsSentence(text, a){
+  const target = sentenceNorm((a.answer || []).join(""));
+  return !!target && sentenceNorm(text).includes(target);
+}
+function pendingSentences(s, path){
+  const v = s.variants ? (s.variants[path] || s.variants.full) : s;
+  const out = [];
+  (v.activities || []).forEach((a, idx) => {
+    if (a.type !== "sentence_build") return;
+    let done = false;
+    if (player && player.id === s.id && player.version === versionOf(s) && player.acts[idx]){
+      done = player.acts[idx].checked === true;
+    } else {
+      const key = s.id + "|" + path;
+      const saved = state.activityView && state.activityView[key] && state.activityView[key][idx];
+      if (saved && saved.type === a.type) done = saved.data.checked === true;
+      else {
+        const sr = resultsStore().sessions[key];
+        const rec = sr && sr.items && sr.items[questionId(s, path, idx, 0)];
+        done = !!(rec && rec.ok);
+      }
+    }
+    if (!done) out.push(a);
+  });
+  return out;
+}
+function hidesSentence(s, text){
+  const path = s.variants ? versionOf(s) : "both";
+  return pendingSentences(s, path).some(a => revealsSentence(text, a));
+}
+const SAFE_SESSION_TITLES = {"G06|short_next":"Next topic: family", "G04|full":"First-meeting greeting"};
+function displaySessionTitle(s){
+  const title = sessionTitle(s);
+  if (sessionLocation(s) !== "webapp" || !hidesSentence(s, title)) return title;
+  return SAFE_SESSION_TITLES[s.id + "|" + versionOf(s)] || "Sentence building";
+}
+const SAFE_SESSION_FOCUS = {
+  "G07|full":"Put the parts of a short introduction in order.",
+  "G06|short_next":"Use の to join two nouns, such as a person and their family."
+};
+
+/* Web session steps follow the activities that are actually shown, in the same order. */
+function sessionSteps(s, v){
+  if (sessionLocation(s) !== "webapp" || s.id === "J01") return v.steps || [];
+  const acts = v.activities || [];
+  if (!acts.length) return v.steps || [];
+  const steps = [];
+  acts.forEach((a, idx) => {
+    if (idx > 0 && acts[idx - 1].type === a.type && a.type !== "listening") return;
+    let group = [a];
+    if (a.type !== "listening"){
+      for (let j = idx + 1; j < acts.length && acts[j].type === a.type; j++) group.push(acts[j]);
+    }
+    const plural = (n, one, many) => n + " " + (n === 1 ? one : many);
+    const sum = field => group.reduce((n, x) => n + (x[field] || []).length, 0);
+    if (a.type === "flashcards") steps.push("Practise with " + plural(sum("cards"), "flashcard", "flashcards") + ". Tap a card to flip it.");
+    else if (a.type === "match") steps.push("Match " + plural(sum("pairs"), "pair", "pairs") + ".");
+    else if (a.type === "listening") steps.push("Listen and answer " + plural(sum("items"), "question", "questions") + ".");
+    else if (a.type === "multiple_choice") steps.push("Answer " + plural(group.length, "Choose question", "Choose questions") + ".");
+    else if (a.type === "sentence_build"){
+      if (group.length === 1 && /dialogue/i.test(a.prompt || "")) steps.push("Put the dialogue in order.");
+      else steps.push(group.length === 1 ? "Build the sentence from the tiles." : "Build " + group.length + " sentences from the tiles.");
+    } else if (a.type === "writing") steps.push(a.mode === "speaking" ? "Practise speaking." : "Complete the writing activity.");
+  });
+  return steps;
+}
+
 function renderResultsView(){
   const R = resultsStore();
   let h = '<div class="card"><h1>Progress and results</h1><p>' + state.ticked.length + ' of 60 sessions done.</p>' + progressHtml("results");
@@ -1264,7 +1369,7 @@ function renderResultsView(){
     const path = s.variants ? versionOf(s) : "both";
     const sr = R.sessions[id + "|" + path];
     const sm = sr ? summarise(sr) : {answered:0, correct:0, wrong:[]};
-    h += '<tr data-result-session="' + id + '"><td><button class="open" style="background:none;border:0;padding:0;min-height:44px" data-open="' + id + '"><b>' + id + '</b></button></td><td>' + (s.variants ? pathShort(path) : "Both") + '</td><td>' + (sm.answered ? esc(scoreText(s, path, sr).replace(/^score /, "")) : "—") + '</td><td class="small">' + (sm.wrong.length ? sm.wrong.map(q => esc(q)).join(", ") : "") + '</td></tr>';
+    h += '<tr data-result-session="' + id + '"><td><button class="open" style="background:none;border:0;padding:0;min-height:44px" data-open="' + id + '"><b>' + id + '</b></button></td><td>' + (s.variants ? pathShort(path) : "Both") + '</td><td>' + (sm.answered ? esc(scoreText(s, path, sr).replace(/^score /, "")) : "—") + '</td><td class="small">' + (sm.wrong.length ? '<ul class="next-up" style="margin:0;padding-left:18px">' + sm.wrong.map(q => '<li>' + qjt(questionLabel(s, path, q)) + '</li>').join("") + '</ul>' : "") + '</td></tr>';
   });
   h += '</tbody></table></div><div class="card"><h2>Google Doc and Duolingo sessions</h2><table><thead><tr><th>Session</th><th>Where</th><th>Ticked</th></tr></thead><tbody>';
   ORDER.forEach(id => {
@@ -1321,6 +1426,10 @@ function closeLesson(){
     window.scrollTo(0, r.scroll || 0);
   } else go("home");
 }
+function ljt(L, text){
+  const particles = L && L.id !== "hiragana-basics" && L.id !== "dakuten-small-kana";
+  return jt(text, false, particles);
+}
 function lessonRomaji(text){ return text ? '<span class="romaji-line lesson-romaji" lang="ja-Latn">' + esc(text) + '</span>' : ""; }
 function renderLesson(){
   const L = DATA.lessons[view.lessonId];
@@ -1331,13 +1440,13 @@ function renderLesson(){
   const fromDoc = lessonReturn && lessonReturn.view && lessonReturn.view.name === "session" && BY_ID[lessonReturn.view.id] && sessionLocation(BY_ID[lessonReturn.view.id]) === "doc";
   const backLabel = (fromRef || fromDoc) ? "Back" : "Back to session";
   let h = '<div class="card lesson" data-lesson="' + esc(L.id) + '"><div class="row"><button class="btn small" data-lesson-close>' + backLabel + '</button><span class="muted">Learn this topic</span></div>';
-  h += '<h1>' + jt(L.title) + '</h1><p class="muted">' + jt(L.summary || "") + '</p>';
+  h += '<h1>' + ljt(L, L.title) + '</h1><p class="muted">' + ljt(L, L.summary || "") + '</p>';
   h += '<div class="lesson-steps" aria-label="Lesson steps">' + labels.map((lb, i) => '<span class="lesson-step' + (i === step ? " cur" : i < step ? " done" : "") + '">' + (i + 1) + ". " + lb + '</span>').join("") + '</div>';
   h += '<p class="lesson-progress" data-lesson-step="' + (step + 1) + '"><b>Step ' + (step + 1) + ' of 4: ' + labels[step] + '</b></p>';
   const byKind = {}; (L.steps || []).forEach(st => { byKind[st.kind] = st; });
   if (step === 0){
     const st = byKind.rule || {};
-    h += '<h2>' + esc(st.heading || "The pattern") + '</h2><ul class="lesson-points">' + (st.points || []).map(p => '<li>' + jt(p) + '</li>').join("") + '</ul>';
+    h += '<h2>' + esc(st.heading || "The pattern") + '</h2><ul class="lesson-points">' + (st.points || []).map(p => '<li>' + ljt(L, p) + '</li>').join("") + '</ul>';
   } else if (step === 1){
     const st = byKind.examples || {};
     h += '<h2>' + esc(st.heading || "Worked examples") + '</h2>';
@@ -1346,13 +1455,13 @@ function renderLesson(){
         '<button class="btn small teal speak" data-lesson-speak="' + i + '" aria-label="Play example ' + (i + 1) + '">🔊</button></div>';
       h += lessonRomaji(ex.romaji);
       if (ex.english) h += '<div>' + esc(ex.english) + '</div>';
-      if (ex.breakdown) h += '<div class="small muted lesson-breakdown">' + jt(ex.breakdown) + '</div>';
+      if (ex.breakdown) h += '<div class="small muted lesson-breakdown">' + ljt(L, ex.breakdown) + '</div>';
       if (lessonNotes[i]) h += '<div class="note" data-novoice><b>Japanese audio is not available on this computer.</b> Read the example instead: <span lang="ja" class="ja" style="font-size:26px">' + esc(ex.japanese) + '</span>' + lessonRomaji(ex.romaji) + '</div>';
       h += '</div>';
     });
   } else if (step === 2){
     const st = byKind.traps || {};
-    h += '<h2>' + esc(st.heading || "Watch out for") + '</h2><ul class="lesson-points">' + (st.points || []).map(p => '<li>' + jt(p) + '</li>').join("") + '</ul>';
+    h += '<h2>' + esc(st.heading || "Watch out for") + '</h2><ul class="lesson-points">' + (st.points || []).map(p => '<li>' + ljt(L, p) + '</li>').join("") + '</ul>';
   } else {
     h += '<h2>Quick check</h2><p class="small muted">Practice only. This does not change your session score, progress or premium packs.</p>';
     (L.quickCheck || []).forEach((q, qi) => {
@@ -1365,7 +1474,7 @@ function renderLesson(){
         h += '<button class="choice' + cls + '" data-qc-choice="' + ci + '"' + (ans != null ? " disabled" : "") + '>' + qjt(c) + '</button>';
       });
       h += '</div>';
-      if (ans != null) h += '<div class="feedback ' + (ans === q.answer ? "ok" : "bad") + '">' + (ans === q.answer ? "Correct!" : "Good try! The answer is " + jt(q.answer) + ".") + ' ' + jt(q.explanation || "") + '</div>';
+      if (ans != null) h += '<div class="feedback ' + (ans === q.answer ? "ok" : "bad") + '">' + (ans === q.answer ? "Correct!" : "Good try! The answer is " + ljt(L, q.answer) + ".") + ' ' + ljt(L, q.explanation || "") + '</div>';
       h += '</div>';
     });
     if (Object.keys(lessonAnswers).some(k => k.indexOf(L.id + "|") === 0)) h += '<p><button class="btn small" data-qc-reset="' + esc(L.id) + '">Try the quick check again</button></p>';
@@ -1442,10 +1551,97 @@ function renderReference(){
 
 /* session player */
 let player = null; // {id, version, acts:[]}
+const ACTIVITY_VIEW_FIELDS = {
+  flashcards:["i","flipped","order"],
+  match:["left","right","doneL","doneR","selL","misses","page","badR"],
+  sentence_build:["pool","built","checked"],
+  multiple_choice:["sel","checked"],
+  listening:["items"],
+  writing:["text","show","note"]
+};
+function restoreRecordedActivity(st, idx){
+  const a = st.a, s = BY_ID[player.id], path = currentSessionPath();
+  const sr = resultsStore().sessions[s.id + "|" + path];
+  if (!sr || !sr.items) return;
+  const rec = n => sr.items[questionId(s, path, idx, n)];
+  if (a.type === "multiple_choice"){
+    const r = rec(0);
+    if (r && a.choices.includes(r.given)){ st.sel = r.given; st.checked = true; }
+  } else if (a.type === "listening"){
+    a.items.forEach((it, ii) => {
+      const r = rec(ii);
+      if (r && it.choices.includes(r.given)){
+        st.items[ii].sel = r.given; st.items[ii].checked = true;
+        if (r.notAssessed){ st.items[ii].note = true; st.items[ii].noAudio = true; }
+      }
+    });
+  } else if (a.type === "match"){
+    a.pairs.forEach((pair, pi) => {
+      const r = rec(pi);
+      if (r && r.ok){ st.doneL.add(pi); st.doneR.add(pi); }
+      else if (r) st.misses++;
+    });
+    if (st.doneL.size && st.doneL.size < a.pairs.length){
+      const firstOpen = st.left.findIndex(pi => !st.doneL.has(pi));
+      if (firstOpen >= 0) st.page = Math.floor(firstOpen / st.per);
+    }
+  } else if (a.type === "sentence_build"){
+    const r = rec(0);
+    if (!r) return;
+    // Older saves stored the joined tile text. Rebuild the sequence of tile indexes.
+    let found = null;
+    const used = new Set();
+    function find(rest, built){
+      if (found) return;
+      if (rest === ""){ if (built.length) found = built.slice(); return; }
+      for (let i = 0; i < a.tiles.length && !found; i++){
+        if (used.has(i)) continue;
+        const tile = String(a.tiles[i]);
+        if (built.length){
+          if (!rest.startsWith(" " + tile)) continue;
+          used.add(i); built.push(i); find(rest.slice(tile.length + 1), built); built.pop(); used.delete(i);
+        } else if (rest.startsWith(tile)){
+          used.add(i); built.push(i); find(rest.slice(tile.length), built); built.pop(); used.delete(i);
+        }
+      }
+    }
+    if (r.given !== "(empty)") find(String(r.given), []);
+    if (found || r.given === "(empty)"){ st.built = found || []; st.checked = !!r.ok; }
+  }
+}
+function savePlayerView(){
+  if (!player) return;
+  const key = player.id + "|" + currentSessionPath();
+  if (!state.activityView || typeof state.activityView !== "object") state.activityView = {};
+  const saved = {};
+  player.acts.forEach((st, idx) => {
+    const fields = ACTIVITY_VIEW_FIELDS[st.a.type];
+    if (!fields) return;
+    const data = {};
+    fields.forEach(f => { if (st[f] !== undefined) data[f] = st[f] instanceof Set ? Array.from(st[f]) : st[f]; });
+    saved[idx] = {type:st.a.type, id:st.a.id || "", data:data};
+  });
+  state.activityView[key] = JSON.parse(JSON.stringify(saved));
+  save();
+}
 function setupPlayer(id){
   const s = BY_ID[id];
   const v = variantOf(s);
   player = {id, version: versionOf(s), acts: (v.activities || []).map(a => initActivity(a))};
+  if (sessionLocation(s) !== "webapp" || id === "J01") return;
+  const key = id + "|" + currentSessionPath();
+  const saved = state.activityView && state.activityView[key];
+  player.acts.forEach((st, idx) => {
+    const prev = saved && saved[idx];
+    const fields = ACTIVITY_VIEW_FIELDS[st.a.type];
+    if (prev && fields && prev.type === st.a.type && prev.id === (st.a.id || "") && prev.data){
+      fields.forEach(f => {
+        if (!(f in prev.data)) return;
+        st[f] = st[f] instanceof Set ? new Set(prev.data[f]) : JSON.parse(JSON.stringify(prev.data[f]));
+      });
+    } else restoreRecordedActivity(st, idx);
+  });
+  if (player.acts.length) savePlayerView();
 }
 function initActivity(a){
   const st = {a};
@@ -1464,6 +1660,19 @@ function initActivity(a){
   if (a.type === "writing"){ st.text = ""; st.show = false; st.note = false; }
   return st;
 }
+function activityPrompt(a, fallback){
+  const text = a.prompt || fallback || "";
+  const s = player && BY_ID[player.id];
+  if (s && sessionLocation(s) === "webapp" && hidesSentence(s, text)) return fallback || "Read the question and choose an answer.";
+  return text;
+}
+function flashcardHidesSentence(c){
+  const s = player && BY_ID[player.id];
+  if (!s || sessionLocation(s) !== "webapp") return false;
+  const path = currentSessionPath();
+  // Only mask a whole multi-part sentence; single vocabulary cards remain available for practice.
+  return pendingSentences(s, path).some(a => (a.answer || []).length > 1 && (revealsSentence(c.front, a) || revealsSentence(c.back, a)));
+}
 function activityHtml(st, idx){
   const a = st.a;
   let h = '<div class="activity" data-activity="' + idx + '" data-type="' + a.type + '">';
@@ -1471,7 +1680,7 @@ function activityHtml(st, idx){
   const speaking = a.type === "writing" && a.mode === "speaking";
   h += '<div class="tag">' + (speaking ? "Speaking" : (names[a.type] || a.type)) + '</div>';
   if (a.type === "multiple_choice"){
-    h += '<div class="prompt">' + qjt(a.prompt) + '</div><div class="choices">';
+    h += '<div class="prompt">' + qjt(activityPrompt(a, "")) + '</div><div class="choices">';
     const seen = new Set();
     choiceOrder(practiceOrderKey((a.id || ("a" + idx))), a.choices.length).forEach(ci => {
       const c = a.choices[ci];
@@ -1484,7 +1693,7 @@ function activityHtml(st, idx){
     h += '</div>';
     if (st.checked) h += st.sel === a.answer ? '<div class="feedback ok">Correct!</div>' : '<div class="feedback bad">Good try! The answer is ' + jt(a.answer) + '.</div><button class="btn small" data-mc-retry style="margin-top:6px">Try again</button>';
   } else if (a.type === "listening"){
-    h += '<div class="prompt">' + qjt(a.prompt || "Listen and choose.") + '</div>' + listeningBanner();
+    h += '<div class="prompt">' + qjt(activityPrompt(a, "Listen and choose.")) + '</div>' + listeningBanner();
     a.items.forEach((it, ii) => {
       const ist = st.items[ii];
       h += '<div class="listen-item" data-listen="' + ii + '"><div class="row"><button class="btn teal speak" data-speak="' + ii + '">🔊 Play ' + (ii+1) + '</button><span class="muted small">Item ' + (ii+1) + ' of ' + a.items.length + '</span></div>';
@@ -1504,7 +1713,7 @@ function activityHtml(st, idx){
       h += '</div>';
     });
   } else if (a.type === "match"){
-    h += '<div class="prompt">' + qjt(a.prompt || "Match the pairs.") + '</div>';
+    h += '<div class="prompt">' + qjt(activityPrompt(a, "Match the pairs.")) + '</div>';
     const start = st.page * st.per, end = Math.min(st.pairs.length, start + st.per);
     const L = st.left.slice(start, end), Rr = st.right.slice(start, end);
     if (st.pages > 1) h += '<p class="small muted">Group ' + (st.page+1) + ' of ' + st.pages + '</p>';
@@ -1521,10 +1730,10 @@ function activityHtml(st, idx){
   } else if (a.type === "flashcards"){
     const ci = st.order[st.i];
     const c = a.cards[ci];
-    h += '<button class="flashcard" data-flip aria-label="Flip card"><span class="face' + (JA_RE.test(st.flipped ? c.back : c.front) ? " ja" : "") + '">' + (st.flipped ? jt(c.back) : qjt(c.front)) + '</span><span class="hint">Tap to flip · ' + (st.flipped ? "back" : "front") + '</span></button>';
+    h += '<button class="flashcard" data-flip aria-label="Flip card"><span class="face' + (JA_RE.test(st.flipped ? c.back : c.front) ? " ja" : "") + '">' + (flashcardHidesSentence(c) ? "This sentence is in the sentence-building puzzle below. Practise this card after you build it." : (st.flipped ? jt(c.back) : qjt(c.front))) + '</span><span class="hint">Tap to flip · ' + (st.flipped ? "back" : "front") + '</span></button>';
     h += '<div class="row" style="margin-top:10px;justify-content:center"><button class="btn" data-fc-prev' + (st.i === 0 ? " disabled" : "") + '>← Previous</button><span class="muted">' + (st.i+1) + ' / ' + a.cards.length + '</span><button class="btn" data-fc-next' + (st.i >= a.cards.length - 1 ? " disabled" : "") + '>Next →</button><button class="btn small" data-fc-shuffle>Shuffle</button></div>';
   } else if (a.type === "sentence_build"){
-    h += '<div class="prompt">' + qjt(a.prompt || "Build the sentence.") + '</div>';
+    h += '<div class="prompt">' + qjt(st.checked !== true && revealsSentence(a.prompt || "", a) ? "Put the tiles in order to build the sentence." : (a.prompt || "Build the sentence.")) + '</div>';
     h += '<div class="tiles answer" data-sb-answer>' + st.built.map((ti, bi) => '<button class="tile" data-sb-back="' + bi + '">' + qjt(a.tiles[ti]) + '</button>').join("") + '</div>';
     h += '<p class="small muted">Tap tiles to build. Tap a placed tile to put it back.</p>';
     h += '<div class="tiles" data-sb-pool>' + st.pool.map(ti => '<button class="tile' + (st.built.indexOf(ti) >= 0 ? " used" : "") + '" data-sb-tile="' + ti + '"' + (st.built.indexOf(ti) >= 0 ? " disabled" : "") + '>' + qjt(a.tiles[ti]) + '</button>').join("") + '</div>';
@@ -1582,14 +1791,18 @@ function renderSession(){
   const v = variantOf(s);
   const pos = ORDER.indexOf(id);
   let h = '<div class="card"><div class="row"><button class="btn small" data-nav="days">← Sessions</button><span class="muted">' + esc(TRACK_NAMES[s.track]) + '</span></div>';
-  h += '<h1><span class="sid">' + id + '</span> ' + qjt(v.title) + '</h1><div>' + pathChip(s) + ' <span class="muted small">20 minutes, then a 5-minute break</span></div>';
+  h += '<h1><span class="sid">' + id + '</span> ' + qjt(displaySessionTitle(s)) + '</h1><div>' + pathChip(s) + ' <span class="muted small">20 minutes, then a 5-minute break</span></div>';
   if (s.variants && !currentPath(s.track)) h += '<div class="note">J01 is not done yet, so this shows the full revision version for now.</div>';
   if (s.variants && isTicked(id) && state.tickPaths[id] && state.tickPaths[id] !== currentPath(s.track)) h += '<p class="small muted">This ticked session keeps the version it was done with.</p>';
   if (s.track === "variety") h += '<p class="prompt">Duolingo Japanese for 20 minutes.</p>';
-  else if (v.focus) h += '<p class="prompt">' + qjt(v.focus) + '</p>';
+  else if (v.focus){
+    const hidden = sessionLocation(s) === "webapp" && hidesSentence(s, v.focus);
+    const focus = hidden ? (SAFE_SESSION_FOCUS[s.id + "|" + versionOf(s)] || "Put the tiles in order to build the sentence.") : v.focus;
+    h += '<p class="prompt">' + qjt(focus) + '</p>';
+  }
   h += learnButtonHtml(s);
   if (s.track === "variety") h += '<h3>Steps</h3><ol><li>Open Duolingo Japanese (free version).</li><li>Work for 20 minutes.</li><li>Tick the session. Duolingo does not tick it for you.</li></ol>';
-  else if (v.steps && v.steps.length) h += '<h3>Steps</h3><ol>' + v.steps.map(x => '<li>' + qjt(x) + '</li>').join("") + '</ol>';
+  else if (sessionSteps(s, v).length) h += '<h3>Steps</h3><ol data-session-steps>' + sessionSteps(s, v).map(x => '<li>' + qjt(sessionLocation(s) === "webapp" && hidesSentence(s, x) ? "Build the sentence from the tiles." : x) + '</li>').join("") + '</ol>';
   h += '<div id="timer-box">' + timerHtml() + '</div>';
   if (s.track === "variety"){
     const A = (s.choice && s.choice.A) || {};
@@ -1753,11 +1966,18 @@ document.addEventListener("click", function(ev){
   if (t.dataset.markIncluded){ markIncluded(); rerenderKeepScroll(); return; }
   if (t.dataset.vchoice){ state.varietyChoice[view.id] = t.dataset.vchoice; save(); rerenderKeepScroll(); return; }
 });
+document.addEventListener("click", function(ev){
+  const t = ev.target.closest("button, [data-nav]");
+  if (!t || !player || view.name !== "session") return;
+  if (sessionLocation(BY_ID[player.id]) !== "webapp" || player.id === "J01") return;
+  if (t.closest("[data-activity]")) savePlayerView();
+});
 document.addEventListener("input", function(ev){
   const t = ev.target;
   if (t.matches("[data-writing]") && player){
     const actEl = t.closest("[data-activity]");
     player.acts[+actEl.dataset.activity].text = t.value;
+    if (sessionLocation(BY_ID[player.id]) === "webapp") savePlayerView();
   }
 });
 function fallbackCopy(text, done){
