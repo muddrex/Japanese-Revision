@@ -609,6 +609,8 @@ function redoSession(id){
 }
 function startJ01Redo(){
   if (!state.diagnosticDone) return;
+  const active = activeJ01Repeat();
+  if (active){ startDiagnostic(active); return; }
   const H = historyStore();
   const attempt = state.j01Redo ? state.j01Redo.attempt : 1;
   state.j01Redo = {attempt: attempt + 1, started: sydneyToday(), active: true};
@@ -954,8 +956,9 @@ function scoreLineHtml(id){
   const s = BY_ID[id];
   if (id === "J01") {
     if (!state.diagnosticDone || !state.scores) return "Your J01 scores will show here.";
-    const tot = TRACKS.reduce((n, t) => n + (state.scores[t] || 0), 0);
-    return "You got " + tot + " out of " + (TRACKS.length * 10) + " on J01: " + TRACKS.map(t => TRACK_NAMES[t] + " " + state.scores[t] + "/10").join(", ") + ".";
+    const latest = (latestJ01() || {}).scores || state.scores;
+    const tot = TRACKS.reduce((n, t) => n + (latest[t] || 0), 0);
+    return "You got " + tot + " out of " + (TRACKS.length * 10) + " on J01: " + TRACKS.map(t => TRACK_NAMES[t] + " " + latest[t] + "/10").join(", ") + ".";
   }
   const path = s.variants ? versionOf(s) : "both";
   const sr = resultsStore().sessions[id + "|" + path];
@@ -1015,6 +1018,12 @@ function renderSide(){
   side.innerHTML = h;
 }
 function render(){
+  const repeat = activeJ01Repeat();
+  if (repeat && view.name === "session" && view.id === "J01"){
+    const saved=state.diagProgress;
+    diag={mode:repeat,answers:saved.answers.slice(),i:saved.i || 0};
+    view={name:"diagnostic"};
+  }
   renderHeader();
   let html = "";
   if (!storageOK) html += '<div class="note">Progress cannot be saved in this browser (storage is blocked). You can still use the app.</div>';
@@ -1031,6 +1040,14 @@ function render(){
     default: html += renderHome();
   }
   app.innerHTML = html;
+  if (view.name === "session") protectSessionText(app, BY_ID[view.id]);
+  else if (view.name === "lesson") protectSessionText(app, sentenceLessonSession());
+  else if (view.name === "progress"){
+    app.querySelectorAll("[data-result-session] .next-up").forEach(el => {
+      protectSessionText(el, BY_ID[el.closest("[data-result-session]").dataset.resultSession]);
+    });
+  }
+  rememberView();
   window.scrollTo(0, 0);
 }
 function go(name, extra){ view = Object.assign({name}, extra || {}); render(); }
@@ -1046,7 +1063,8 @@ function originalPaths(){
 function pathsTableHtml(editable){
   let h = '<table class="paths"><thead><tr><th>Topic</th><th>Score</th><th>Path</th></tr></thead><tbody>';
   TRACKS.forEach(t => {
-    const sc = state.scores ? state.scores[t] : null;
+    const latest = latestJ01();
+    const sc = latest ? latest.scores[t] : state.scores ? state.scores[t] : null;
     const p = currentPath(t);
     h += '<tr data-topic="' + t + '"><td>' + TRACK_NAMES[t] + (state.parentOverrides[t] ? ' <span class="chip">parent set</span>' : '') + '</td><td>' + (sc == null ? "—" : sc + " / 10") + '</td><td>';
     if (editable && state.diagnosticDone){
@@ -1062,6 +1080,11 @@ function pathsTableHtml(editable){
 function renderHome(){
   let h = '<div class="card"><h1>Hi Cedric! 日本語の復習</h1><p class="muted">Japanese revision · work on a session whenever you have time · 5-minute break between sessions</p>';
   h += progressHtml("home");
+  const repeat = activeJ01Repeat();
+  if (repeat){
+    const answered=state.diagProgress.answers.filter(a => a != null).length;
+    h += '<div class="info" data-home-j01><p><b>J01 ' + (repeat === "retake" ? "retake" : "redo") + ' is in progress.</b> ' + answered + ' of ' + state.diagProgress.answers.length + ' answered. Your previous results stay until you finish.</p><button class="btn primary" data-open="J01">Continue J01 ' + (repeat === "retake" ? "retake" : "redo") + '</button></div>';
+  }
   const nx = nextUnticked();
   if (!state.diagnosticDone){
     h += '<div class="info"><b>Start with J01</b>, a quick check of what you remember. Your score for each topic chooses its path.</div>';
@@ -1151,7 +1174,7 @@ function finishDiagnostic(){
       // only move full -> short_next; never back
       if (currentPath(t) === "full" && scores[t] >= 8){ state.paths[t] = "short_next"; }
     });
-    state.attempts.push({mode:"retake", scores});
+    state.attempts.push({mode:"retake", scores, paths:Object.assign({},state.paths)});
     resultsStore().retake = {scores, incorrect: diagIncorrect(diag.answers), answers: diag.answers.slice()};
   } else {
     state.scores = scores;
@@ -1282,10 +1305,157 @@ function questionLabel(s, path, qid){
 }
 
 /* Hide finished sentences before the puzzle is completed. Content itself is not changed. */
-function sentenceNorm(x){ return String(x == null ? "" : x).normalize("NFKC").replace(/[\s。、？！?!.,;:「」（）()]/g, ""); }
+const HIDDEN_SENTENCE = "[hidden until you build the sentence]";
+function mappedSentence(text, roman, breakdown){
+  text = String(text == null ? "" : text);
+  let out = "", map = [];
+  const skip = new Set();
+  if (breakdown){
+    for (const m of text.matchAll(/[（(][^（）()\u3040-\u30ff]*[）)]/g)){
+      for (let k = m.index; k < m.index + m[0].length; k++) skip.add(k);
+    }
+  }
+  for (let i = 0; i < text.length;){
+    const ch = String.fromCodePoint(text.codePointAt(i));
+    const len = ch.length;
+    if (!skip.has(i)){
+      let n = ch.normalize("NFKC").toLowerCase();
+      n = n.replace(/[\u30a1-\u30f6]/g, c => String.fromCharCode(c.charCodeAt(0) - 0x60));
+      if (roman){
+        n = n.replace(/[āá]/g,"a").replace(/ī/g,"i").replace(/ū/g,"u").replace(/ē/g,"e").replace(/[ōó]/g,"o");
+      }
+      for (const c of n){
+        if (c !== "_" && c !== "~" && /[\s\p{P}\p{S}]/u.test(c)) continue;
+        if (c === "〜") continue;
+        out += c;
+        for (let k = 0; k < c.length; k++) map.push([i, i + len]);
+      }
+    }
+    i += len;
+  }
+  return {out, map, text};
+}
+function sentenceNorm(x){ return mappedSentence(x, false, false).out; }
+
+function tileRomanizations(tile){
+  const t = String(tile || "");
+  const out = new Set();
+  const add = x => { if (x) out.add(x); };
+  t.split(/\s+/).filter(Boolean).reduce((acc, word) => {
+    const vs = new Set();
+    const r = romanizeToken(word);
+    if (r) vs.add(r);
+    vs.add(kanaToRomaji(word));
+    [["は","wa"],["へ","e"],["を","o"],["を","wo"]].forEach(([k, v]) => {
+      if (word.endsWith(k)) vs.add(kanaToRomaji(word.slice(0, -k.length)) + " " + v);
+    });
+    const next = [];
+    acc.forEach(a => vs.forEach(v => { if (next.length < 32) next.push((a ? a + " " : "") + v); }));
+    return next;
+  }, [""]).forEach(add);
+  return [...out];
+}
+const sentencePatternCache = new WeakMap();
+function sentencePatterns(a){
+  if (sentencePatternCache.has(a)) return sentencePatternCache.get(a);
+  const tiles = (a.answer || []).map(String);
+  const ja = new Set(), ro = new Set();
+  const variants = [tiles];
+  // A corresponding question uses the same particle and ending, for example どこから きましたか.
+  const questions = { "から":["どこ","だれ"], "に":["どこ","なんじ"], "が":["なに","だれ"], "を":["なに"] };
+  if (tiles.length > 1){
+    tiles.forEach((tile, i) => {
+      const n = sentenceNorm(tile);
+      Object.keys(questions).forEach(particle => {
+        if (n.length > particle.length && n.endsWith(particle)){
+          questions[particle].forEach(q => {
+            const v = tiles.slice(); v[i] = q + particle; variants.push(v);
+          });
+        }
+      });
+    });
+  }
+  variants.forEach((v, vi) => {
+    if (v.length === 1){
+      const f = sentenceNorm(v[0]); if (f) ja.add(f);
+      return;
+    }
+    for (let i = 0; i < v.length; i++){
+      for (let j = i + 2; j <= v.length; j++){
+        const part = v.slice(i, j);
+        const f = sentenceNorm(part.join(""));
+        if (!f) continue;
+        // Ignore very short accidental joins; normal puzzle tiles form longer phrases.
+        if (vi > 0 || j - i < v.length){
+          if (f.length < 3) continue;
+        }
+        ja.add(f);
+        let combinations = [""];
+        part.forEach(t => {
+          const next = [];
+          const rs = /[\u3040-\u30ff]/.test(t) ? tileRomanizations(t) : [t];
+          combinations.forEach(c => rs.forEach(r => { if (next.length < 64) next.push(c + " " + r); }));
+          combinations = next;
+        });
+        combinations.forEach(c => {
+          const r = mappedSentence(c, true, false).out;
+          if (r.length >= 6 && /[a-z]/.test(r)) ro.add(r);
+        });
+      }
+    }
+  });
+  const res = {
+    ja:[...ja].sort((x,y) => y.length-x.length),
+    ro:[...ro].sort((x,y) => y.length-x.length)
+  };
+  sentencePatternCache.set(a,res);
+  return res;
+}
+function sentenceRanges(text, puzzles, breakdown){
+  text = String(text == null ? "" : text);
+  if (!text || !puzzles.length) return [];
+  const ranges = [];
+  const main = mappedSentence(text, false, breakdown);
+  let roman = null;
+  puzzles.forEach(a => {
+    const pats = sentencePatterns(a);
+    pats.ja.forEach(f => {
+      let at = main.out.indexOf(f);
+      while (at >= 0){
+        ranges.push([main.map[at][0], main.map[at+f.length-1][1]]);
+        at = main.out.indexOf(f, at + 1);
+      }
+    });
+    if (/[A-Za-zāīūēōĀĪŪĒŌ]/.test(text)){
+      if (!roman) roman = mappedSentence(text, true, breakdown);
+      pats.ro.forEach(f => {
+        let at = roman.out.indexOf(f);
+        while (at >= 0){
+          const st = roman.map[at][0], en = roman.map[at+f.length-1][1];
+          const before = st > 0 ? text[st-1] : "", after = text[en] || "";
+          if (!/[A-Za-z]/.test(before) && !/[A-Za-z]/.test(after)) ranges.push([st,en]);
+          at = roman.out.indexOf(f, at + 1);
+        }
+      });
+    }
+  });
+  ranges.sort((x,y) => x[0]-y[0] || y[1]-x[1]);
+  const merged=[];
+  ranges.forEach(r => {
+    const last=merged[merged.length-1];
+    if(last && r[0] <= last[1]) last[1]=Math.max(last[1],r[1]);
+    else merged.push(r.slice());
+  });
+  // Include the question ending so a hidden question does not leave a stray か.
+  merged.forEach(r => {
+    const rest=text.slice(r[1]);
+    const m=/^(?:\s*か|\s+ka)(?=[\s。、？！?!.,…]|$)/i.exec(rest);
+    if(m) r[1]+=m[0].length;
+  });
+  return merged;
+}
 function revealsSentence(text, a){
-  const target = sentenceNorm((a.answer || []).join(""));
-  return !!target && sentenceNorm(text).includes(target);
+  return sentenceRanges(text, [a], false).length > 0;
 }
 function pendingSentences(s, path){
   const v = s.variants ? (s.variants[path] || s.variants.full) : s;
@@ -1324,6 +1494,160 @@ const SAFE_SESSION_FOCUS = {
   "G06|short_next":"Use の to join two nouns, such as a person and their family."
 };
 
+/* Final check of everything rendered for a session or the lesson opened from it. */
+const SENTENCE_INLINE = new Set(["SPAN","B","STRONG","I","EM","SMALL","CODE","BR","SUP","SUB"]);
+function contentText(nodes){
+  let main = "", romaji = "";
+  function rec(n, inRomaji){
+    if (n.nodeType === 3){ if (inRomaji) romaji += n.nodeValue; else main += n.nodeValue; return; }
+    if (n.nodeType !== 1) return;
+    const r = inRomaji || n.classList.contains("romaji-line");
+    if (!inRomaji && r) romaji += " ";
+    n.childNodes.forEach(c => rec(c, r));
+  }
+  nodes.forEach(n => rec(n,false));
+  return {main,romaji};
+}
+function protectSessionText(root, s){
+  if (!s || s.id === "J01" || sessionLocation(s) !== "webapp") return;
+  const path=s.variants ? versionOf(s) : "both";
+  const pending=pendingSentences(s,path).filter(a => (a.answer || []).length > 1);
+  if (!pending.length) return;
+  const leaks = (text, breakdown) => sentenceRanges(text,pending,breakdown).length > 0;
+  const hiddenHtml='<span class="muted" data-hidden-sentence>' + esc(HIDDEN_SENTENCE) + '</span>';
+
+  function segment(parent,nodes){
+    if (!nodes.length) return;
+    const c=contentText(nodes);
+    const lessonBreakdown=parent.classList && parent.classList.contains("lesson-breakdown");
+    const ranges=sentenceRanges(c.main,pending,false);
+    const br=lessonBreakdown ? sentenceRanges(c.main,pending,true) : [];
+    const rom=leaks(c.romaji,false);
+    if (!ranges.length && !br.length && !rom) return;
+    const holder=document.createElement("span");
+    nodes[0].before(holder);
+    nodes.forEach(n => holder.appendChild(n));
+    const choice=parent.closest && parent.closest("[data-mc],[data-listen-choice],[data-ml],[data-mr],[data-qc-choice]");
+    if (choice){
+      const siblings=Array.from(choice.parentElement ? choice.parentElement.children : []).filter(e => e.matches("button"));
+      const num=siblings.indexOf(choice)+1;
+      holder.innerHTML='<span data-hidden-sentence>Hidden answer' + (num>0 ? " " + num : "") + ' — build the sentence first</span>';
+      choice.disabled=true;
+    } else if (ranges.length && !br.length){
+      const roman=!parent.closest('[data-type="multiple_choice"],[data-type="listening"],[data-type="match"],[data-qc]');
+      const hasRomaji=!!holder.querySelector(".romaji-line");
+      let remaining=c.main;
+      ranges.slice().reverse().forEach(r => { remaining=remaining.slice(0,r[0])+remaining.slice(r[1]); });
+      if (!sentenceNorm(remaining)) holder.innerHTML=hiddenHtml;
+      else {
+        // Re-render the safe parts so remaining Japanese keeps its reading aid.
+        let html="",at=0;
+        ranges.forEach(r => {
+          if(r[0]>=at){
+            const before=c.main.slice(at,r[0]);
+            html += roman && hasRomaji ? (view.name==="lesson" ? ljt(DATA.lessons[view.lessonId],before) : jt(before,false)) : qjt(before);
+            html += hiddenHtml;
+          }
+          let end=r[1];
+          while(end<c.main.length && /[。？！?!]/.test(c.main[end])) end++;
+          at=Math.max(at,end);
+        });
+        const tail=c.main.slice(at);
+        html += roman && hasRomaji ? (view.name==="lesson" ? ljt(DATA.lessons[view.lessonId],tail) : jt(tail,false)) : qjt(tail);
+        holder.innerHTML=html;
+      }
+    } else holder.innerHTML=hiddenHtml;
+    const prompt=parent.closest && parent.closest(".prompt");
+    if(prompt){
+      const box=prompt.closest("[data-activity],[data-qc]");
+      if(box && box.dataset.type !== "sentence_build" && box.dataset.type !== "writing"){
+        box.querySelectorAll("[data-mc],[data-listen-choice],[data-ml],[data-mr],[data-qc-choice],[data-speak]").forEach(b => { b.disabled=true; });
+        if(!box.querySelector("[data-hidden-note]")) prompt.insertAdjacentHTML("afterend", '<p class="small muted" data-hidden-note>Build the sentence in the puzzle first. Then come back to this question.</p>');
+      }
+    }
+  }
+
+  function walk(el){
+    if (el.matches("[data-sb-pool],[data-sb-answer],textarea,script,style,#timer-box")) return;
+    if (el.matches(".lesson-example")){
+      const c=contentText([el]);
+      const bd=el.querySelector(".lesson-breakdown");
+      if(leaks(c.main,false) || leaks(c.romaji,false) || (bd && leaks(bd.textContent,true))){
+        el.innerHTML=hiddenHtml;
+        return;
+      }
+    }
+    if (el.matches(".flashcard")){
+      const face=el.querySelector(".face");
+      if(face) walk(face);
+      return;
+    }
+    if (el.matches("[data-listen]")){
+      const act=el.closest("[data-activity]");
+      const st=player && act && player.acts[+act.dataset.activity];
+      const it=st && st.a.items && st.a.items[+el.dataset.listen];
+      if(it && leaks(it.speak,false)){
+        el.querySelectorAll("[data-speak],[data-listen-choice]").forEach(b => { b.disabled=true; });
+        el.insertAdjacentHTML("beforeend", '<p class="small muted" data-hidden-note>Build the sentence in the puzzle first. Then come back to this question.</p>');
+      }
+    }
+    if (el.tagName==="H1"){
+      // Preserve the session code.
+      const nodes=Array.from(el.childNodes).filter(n => !(n.nodeType===1 && n.classList.contains("sid")));
+      segment(el,nodes);
+      return;
+    }
+    let group=[];
+    const flush=()=>{ if(group.length){ const g=group; group=[]; segment(el,g); } };
+    Array.from(el.childNodes).forEach(n => {
+      if(n.nodeType===3 || (n.nodeType===1 && SENTENCE_INLINE.has(n.tagName))){
+        group.push(n);
+      } else {
+        flush();
+        if(n.nodeType===1) walk(n);
+      }
+    });
+    flush();
+  }
+  walk(root);
+  root.querySelectorAll("[aria-label],[title],[placeholder]").forEach(el => {
+    if(el.closest("[data-sb-pool],[data-sb-answer]")) return;
+    ["aria-label","title","placeholder"].forEach(attr => {
+      if(el.hasAttribute(attr) && leaks(el.getAttribute(attr),false)) el.setAttribute(attr,HIDDEN_SENTENCE);
+    });
+  });
+}
+function sentenceLessonSession(){
+  if(view.name!=="lesson" || !lessonReturn || !lessonReturn.view || lessonReturn.view.name!=="session") return null;
+  return BY_ID[lessonReturn.view.id] || null;
+}
+
+function latestJ01(){
+  if(!state.diagnosticDone) return null;
+  const attempts=Array.isArray(state.attempts) ? state.attempts : [];
+  for(let i=attempts.length-1;i>=0;i--){
+    const a=attempts[i];
+    if(a && a.scores && ["first","redo","retake"].includes(a.mode)) return a;
+  }
+  if(state.retakeUsed && state.retakeScores){
+    const redo=state.j01Redo;
+    if(state.history && state.history.j01 && redo && redo.scores && redo.finished && state.retakeDate && redo.finished>state.retakeDate)
+      return {mode:"redo",scores:redo.scores};
+    return {mode:"retake",scores:state.retakeScores};
+  }
+  return state.scores ? {mode:"first",scores:state.scores} : null;
+}
+function activeJ01Repeat(){
+  if(!state.diagnosticDone || !state.diagProgress || !Array.isArray(state.diagProgress.answers)) return null;
+  const m=state.diagProgress.mode;
+  if(m==="redo" || (m==="retake" && !state.retakeUsed)) return m;
+  return null;
+}
+const VIEW_KEY=KEY+"-view";
+function rememberView(){
+  try { sessionStorage.setItem(VIEW_KEY,JSON.stringify({view,lessonReturn,refTab})); } catch(e){}
+}
+
 /* Web session steps follow the activities that are actually shown, in the same order. */
 function sessionSteps(s, v){
   if (sessionLocation(s) !== "webapp" || s.id === "J01") return v.steps || [];
@@ -1350,15 +1674,42 @@ function sessionSteps(s, v){
   return steps;
 }
 
+// Show the path each attempt actually set; a retake never moves a topic back to Path A.
+function latestJ01Path(latest,t){
+  if(latest.mode!=="retake"){
+    const sc=latest.scores[t];
+    return typeof sc==="number" ? pathForScore(sc) : null;
+  }
+  if(latest.paths && latest.paths[t]) return latest.paths[t];
+  let p=null;
+  const attempts=Array.isArray(state.attempts)?state.attempts:[];
+  for(const a of attempts){
+    if(!a || !a.scores) continue;
+    if(a.mode==="first" || a.mode==="redo") p=pathForScore(a.scores[t]);
+    else if(a.mode==="retake"){
+      if(p==null) p=(state.originalPaths && state.originalPaths[t]) || currentPath(t);
+      if(p==="full" && a.scores[t]>=8) p="short_next";
+    }
+    if(a===latest) break;
+  }
+  if(p==null){
+    p=(state.originalPaths && state.originalPaths[t]) || currentPath(t);
+    if(p==="full" && latest.scores[t]>=8) p="short_next";
+  }
+  return p;
+}
 function renderResultsView(){
   const R = resultsStore();
-  let h = '<div class="card"><h1>Progress and results</h1><p>' + state.ticked.length + ' of 60 sessions done.</p>' + progressHtml("results");
+  let h = '<div class="card"><h1>Progress and results</h1>' + progressHtml("results");
   h += '<h2>Diagnostic</h2>';
-  if (state.diagnosticDone && state.scores) {
-    const o = originalPaths();
-    h += '<table class="paths"><thead><tr><th>Topic</th><th>J01 score</th><th>Path from J01</th>' + (state.retakeUsed ? '<th>Retake score</th>' : '') + '<th>Current path</th></tr></thead><tbody>';
+  const latest = latestJ01();
+  if (state.diagnosticDone && latest) {
+    const label = latest.mode === "retake" ? "Latest finished attempt: J01 retake." : latest.mode === "redo" ? "Latest finished attempt: J01 redo." : "J01 diagnostic.";
+    h += '<p class="small muted" data-latest-j01="' + esc(latest.mode) + '">' + label + '</p>';
+    h += '<table class="paths"><thead><tr><th>Topic</th><th>J01 score</th><th>Path from J01</th><th>Current path</th></tr></thead><tbody>';
     TRACKS.forEach(t => {
-      h += '<tr data-topic="' + t + '"><td>' + TRACK_NAMES[t] + '</td><td>' + (state.firstScores ? state.firstScores[t] : state.scores[t]) + ' / 10</td><td>' + esc(pathName(o[t])) + '</td>' + (state.retakeUsed && state.retakeScores ? '<td>' + state.retakeScores[t] + ' / 10</td>' : '') + '<td>' + esc(pathName(currentPath(t))) + (state.parentOverrides[t] ? ' <span class="chip">parent set</span>' : '') + '</td></tr>';
+      const sc=latest.scores[t];
+      h += '<tr data-topic="' + t + '"><td>' + TRACK_NAMES[t] + '</td><td>' + (sc == null ? "—" : sc + " / 10") + '</td><td>' + esc(pathName(latestJ01Path(latest,t))) + '</td><td>' + esc(pathName(currentPath(t))) + (state.parentOverrides[t] ? ' <span class="chip">parent set</span>' : '') + '</td></tr>';
     });
     h += '</tbody></table>';
   } else h += '<p>J01 is not done yet.</p>';
@@ -1663,7 +2014,7 @@ function initActivity(a){
 function activityPrompt(a, fallback){
   const text = a.prompt || fallback || "";
   const s = player && BY_ID[player.id];
-  if (s && sessionLocation(s) === "webapp" && hidesSentence(s, text)) return fallback || "Read the question and choose an answer.";
+  if (s && sessionLocation(s) === "webapp" && pendingSentences(s, s.variants ? versionOf(s) : "both").some(p => (p.answer || []).length === 1 && revealsSentence(text, p))) return fallback || "Read the question and choose an answer.";
   return text;
 }
 function flashcardHidesSentence(c){
@@ -1730,7 +2081,7 @@ function activityHtml(st, idx){
   } else if (a.type === "flashcards"){
     const ci = st.order[st.i];
     const c = a.cards[ci];
-    h += '<button class="flashcard" data-flip aria-label="Flip card"><span class="face' + (JA_RE.test(st.flipped ? c.back : c.front) ? " ja" : "") + '">' + (flashcardHidesSentence(c) ? "This sentence is in the sentence-building puzzle below. Practise this card after you build it." : (st.flipped ? jt(c.back) : qjt(c.front))) + '</span><span class="hint">Tap to flip · ' + (st.flipped ? "back" : "front") + '</span></button>';
+    h += '<button class="flashcard" data-flip aria-label="Flip card"><span class="face' + (JA_RE.test(st.flipped ? c.back : c.front) ? " ja" : "") + '">' + (flashcardHidesSentence(c) ? (st.flipped ? "This sentence is in the sentence-building puzzle below. Its meaning is also hidden until you build it." : "This sentence is in the sentence-building puzzle below. Practise this card after you build it.") : (st.flipped ? jt(c.back) : qjt(c.front))) + '</span><span class="hint">Tap to flip · ' + (st.flipped ? "back" : "front") + '</span></button>';
     h += '<div class="row" style="margin-top:10px;justify-content:center"><button class="btn" data-fc-prev' + (st.i === 0 ? " disabled" : "") + '>← Previous</button><span class="muted">' + (st.i+1) + ' / ' + a.cards.length + '</span><button class="btn" data-fc-next' + (st.i >= a.cards.length - 1 ? " disabled" : "") + '>Next →</button><button class="btn small" data-fc-shuffle>Shuffle</button></div>';
   } else if (a.type === "sentence_build"){
     h += '<div class="prompt">' + qjt(st.checked !== true && revealsSentence(a.prompt || "", a) ? "Put the tiles in order to build the sentence." : (a.prompt || "Build the sentence.")) + '</div>';
@@ -1797,7 +2148,7 @@ function renderSession(){
   if (s.track === "variety") h += '<p class="prompt">Duolingo Japanese for 20 minutes.</p>';
   else if (v.focus){
     const hidden = sessionLocation(s) === "webapp" && hidesSentence(s, v.focus);
-    const focus = hidden ? (SAFE_SESSION_FOCUS[s.id + "|" + versionOf(s)] || "Put the tiles in order to build the sentence.") : v.focus;
+    const focus = hidden && SAFE_SESSION_FOCUS[s.id + "|" + versionOf(s)] ? SAFE_SESSION_FOCUS[s.id + "|" + versionOf(s)] : v.focus;
     h += '<p class="prompt">' + qjt(focus) + '</p>';
   }
   h += learnButtonHtml(s);
@@ -1837,6 +2188,9 @@ document.addEventListener("click", function(ev){
     const L = DATA.lessons[view.lessonId];
     const i = Number(t.dataset.lessonSpeak);
     const ex = L && L.steps.find(st => st.kind === "examples").examples[i];
+    const lessonSession=sentenceLessonSession();
+    const blocked=ex && lessonSession && sessionLocation(lessonSession)==="webapp" && pendingSentences(lessonSession,lessonSession.variants ? versionOf(lessonSession) : "both").some(a => (a.answer||[]).length>1 && revealsSentence(ex.speak || ex.japanese,a));
+    if(blocked) return;
     const ok = ex ? speakJa(ex.speak || ex.japanese) : false;
     if (!ok){ lessonNotes[i] = true; rerenderKeepScroll(); }
     return;
@@ -1867,6 +2221,8 @@ document.addEventListener("click", function(ev){
   if (t.dataset.tick){ const id = t.dataset.tick; setTick(id, !isTicked(id)); if (view.name === "results") { rerenderKeepScroll(); } else rerenderKeepScroll(); return; }
   if (t.dataset.startDiag){
     const mode = t.dataset.startDiag;
+    const active = activeJ01Repeat();
+    if (active){ startDiagnostic(active); return; }
     if (mode === "retake" && !retakeAvailable() && !(state.diagProgress && state.diagProgress.mode === "retake")) return;
     startDiagnostic(mode); return;
   }
@@ -1910,6 +2266,8 @@ document.addEventListener("click", function(ev){
     if (t.hasAttribute("data-mc-retry")){ st.sel = null; st.checked = false; rerenderKeepScroll(); return; }
     if (t.dataset.speak != null){
       const ii = +t.dataset.speak; const it = a.items[ii];
+      const listenSession=BY_ID[player.id];
+      if(listenSession && pendingSentences(listenSession,currentSessionPath()).some(q => (q.answer||[]).length>1 && revealsSentence(it.speak,q))) return;
       const play = status => {
         if (status === "yes" && speakJa(it.speak)) { st.items[ii].note = false; st.items[ii].heard = true; return; }
         st.items[ii].note = true; st.items[ii].noAudio = true;
@@ -2003,13 +2361,34 @@ document.querySelectorAll("nav.tabs button").forEach(b => b.addEventListener("cl
 /* ---------------- start ---------------- */
 window.__cj = { getState: () => state, versionOf, speakLog: spoken, romanizeToken, scoreDiag, KEY, sydneyToday, updateRewards };
 updateRewards();
+function restoreRepeatView(){
+  let saved=null;
+  try { saved=JSON.parse(sessionStorage.getItem(VIEW_KEY) || "null"); } catch(e){}
+  const v=saved && saved.view;
+  if(v && ["home","days","session","checklist","progress","reference","lesson","results","diagnostic"].includes(v.name)){
+    refTab=saved.refTab || refTab;
+    if(v.name==="diagnostic"){
+      const active=activeJ01Repeat();
+      if(active){ startDiagnostic(active); return; }
+    } else if(v.name==="session"){
+      if(BY_ID[v.id]){
+        // A restored J01 summary should not itself start or replace an attempt.
+        go("session",{id:v.id}); return;
+      }
+    } else if(v.name==="lesson"){
+      if(DATA.lessons && DATA.lessons[v.lessonId]){
+        lessonReturn=saved.lessonReturn || null;
+        go("lesson",{lessonId:v.lessonId,step:v.step || 0}); return;
+      }
+    } else { view=v; render(); return; }
+  }
+  go("home");
+}
 if (!state.diagnosticDone){
   if (state.diagProgress && state.diagProgress.mode === "first") startDiagnostic("first");
   else { diag = {mode:"first", answers:new Array(DATA.diagnostic.questions.length).fill(null), i:0}; go("diagnostic"); }
-} else if (state.diagProgress && state.diagProgress.mode === "retake" && !state.retakeUsed){
-  startDiagnostic("retake");
-} else if (state.diagProgress && state.diagProgress.mode === "redo" && state.diagnosticDone){
-  startDiagnostic("redo");
+} else if (activeJ01Repeat()){
+  restoreRepeatView();
 } else go("home");
 })();
 </script>
