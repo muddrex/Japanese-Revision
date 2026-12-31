@@ -1040,13 +1040,7 @@ function render(){
     default: html += renderHome();
   }
   app.innerHTML = html;
-  if (view.name === "session") protectSessionText(app, BY_ID[view.id]);
-  else if (view.name === "lesson") protectSessionText(app, sentenceLessonSession());
-  else if (view.name === "progress"){
-    app.querySelectorAll("[data-result-session] .next-up").forEach(el => {
-      protectSessionText(el, BY_ID[el.closest("[data-result-session]").dataset.resultSession]);
-    });
-  }
+  cleanFeedbackPunctuation(app);
   rememberView();
   window.scrollTo(0, 0);
 }
@@ -1231,7 +1225,7 @@ function questRowHtml(id){
   const s = BY_ID[id]; const on = isTicked(id);
   let ver;
   if (!s.variants) ver = '<span class="chip">' + (s.track === "variety" ? "Duolingo · both paths" : "Both paths") + '</span>';
-  else if (!currentPath(s.track) && !(on && state.tickPaths[id])) ver = '<span class="small">Set by J01. Path A: ' + jt((SAFE_SESSION_TITLES[s.id + "|full"] && (s.variants.full.activities || []).some(a => a.type === "sentence_build" && revealsSentence(s.variants.full.title, a))) ? SAFE_SESSION_TITLES[s.id + "|full"] : s.variants.full.title) + ' · Path B: ' + jt((SAFE_SESSION_TITLES[s.id + "|short_next"] && (s.variants.short_next.activities || []).some(a => a.type === "sentence_build" && revealsSentence(s.variants.short_next.title, a))) ? SAFE_SESSION_TITLES[s.id + "|short_next"] : s.variants.short_next.title) + '</span>';
+  else if (!currentPath(s.track) && !(isTicked(id) && state.tickPaths[id])) ver = '<span class="small">Set by J01. Path A: ' + jt(titleForPath(s,"full")) + ' · Path B: ' + jt(titleForPath(s,"short_next")) + '</span>';
   else ver = pathChip(s);
   return '<div class="sess' + (on ? " done" : "") + '" data-sess="' + id + '">' +
     '<button class="mini-tick' + (on ? " on" : "") + '" data-tick="' + id + '" aria-pressed="' + on + '" aria-label="' + (on ? "Untick " : "Tick ") + id + '">' + (on ? "✓" : "") + '</button>' +
@@ -1304,7 +1298,7 @@ function questionLabel(s, path, qid){
   return "Choose: " + q.a.prompt;
 }
 
-/* Hide finished sentences before the puzzle is completed. Content itself is not changed. */
+/* Compare sentences while normalising spacing, punctuation and romaji. Content itself is not changed. */
 const HIDDEN_SENTENCE = "[hidden until you build the sentence]";
 function mappedSentence(text, roman, breakdown){
   text = String(text == null ? "" : text);
@@ -1457,169 +1451,88 @@ function sentenceRanges(text, puzzles, breakdown){
 function revealsSentence(text, a){
   return sentenceRanges(text, [a], false).length > 0;
 }
-function pendingSentences(s, path){
-  const v = s.variants ? (s.variants[path] || s.variants.full) : s;
-  const out = [];
-  (v.activities || []).forEach((a, idx) => {
-    if (a.type !== "sentence_build") return;
-    let done = false;
-    if (player && player.id === s.id && player.version === versionOf(s) && player.acts[idx]){
-      done = player.acts[idx].checked === true;
-    } else {
-      const key = s.id + "|" + path;
-      const saved = state.activityView && state.activityView[key] && state.activityView[key][idx];
-      if (saved && saved.type === a.type) done = saved.data.checked === true;
-      else {
-        const sr = resultsStore().sessions[key];
-        const rec = sr && sr.items && sr.items[questionId(s, path, idx, 0)];
-        done = !!(rec && rec.ok);
-      }
-    }
-    if (!done) out.push(a);
-  });
+/* Show puzzles before anything that reveals their sentences. Only the displayed order changes:
+   player state, saved answers and shuffle keys keep the original activity indexes. */
+function activityTexts(a){
+  const out=[];
+  function walk(x,key){
+    if(key==="id" || key==="type") return;
+    if(typeof x==="string") out.push(x);
+    else if(Array.isArray(x)) x.forEach(y=>walk(y,key));
+    else if(x && typeof x==="object") Object.keys(x).forEach(k=>walk(x[k],k));
+  }
+  if(a.type==="sentence_build"){
+    if(a.prompt) out.push(a.prompt);
+    // Individual tiles are not a finished sentence, but a tile could contain another complete sentence.
+    (a.tiles||[]).forEach(t=>out.push(String(t)));
+  } else walk(a,"");
   return out;
 }
-function hidesSentence(s, text){
-  const path = s.variants ? versionOf(s) : "both";
-  return pendingSentences(s, path).some(a => revealsSentence(text, a));
+const activityOrderCache=new WeakMap();
+function orderedActivityIndices(s,v){
+  const acts=v.activities||[];
+  if(sessionLocation(s)!=="webapp" || s.id==="J01") return acts.map((_,i)=>i);
+  if(activityOrderCache.has(v)) return activityOrderCache.get(v);
+  const deps=acts.map((a,i)=>{
+    const texts=activityTexts(a);
+    const d=[];
+    acts.forEach((p,j)=>{
+      if(j>i && p.type==="sentence_build" && texts.some(t=>revealsSentence(t,p))) d.push(j);
+    });
+    return d;
+  });
+  const out=[],done=new Set(),visiting=new Set();
+  function visit(i){
+    if(done.has(i)||visiting.has(i))return;
+    visiting.add(i);
+    deps[i].forEach(visit);
+    visiting.delete(i);
+    done.add(i);
+    out.push(i);
+  }
+  acts.forEach((_,i)=>visit(i));
+  activityOrderCache.set(v,out);
+  return out;
+}
+function sessionPuzzlesRevealedBy(s,v,text,path){
+  if(!s || sessionLocation(s)!=="webapp" || s.id==="J01")return [];
+  return (v.activities||[]).map((a,i)=>({a,i}))
+    .filter(x=>x.a.type==="sentence_build" && revealsSentence(text,x.a))
+    .map(x=>x.i);
 }
 const SAFE_SESSION_TITLES = {"G06|short_next":"Next topic: family", "G04|full":"First-meeting greeting"};
+function titleForPath(s,path){
+  if(s.track==="variety")return sessionTitle(s);
+  const v=s.variants ? (s.variants[path]||s.variants.full) : s;
+  const title=v.title;
+  if(!sessionPuzzlesRevealedBy(s,v,title).length)return title;
+  return SAFE_SESSION_TITLES[s.id+"|"+path] || ((TRACK_NAMES[s.track]||"Japanese")+" practice");
+}
 function displaySessionTitle(s){
-  const title = sessionTitle(s);
-  if (sessionLocation(s) !== "webapp" || !hidesSentence(s, title)) return title;
-  return SAFE_SESSION_TITLES[s.id + "|" + versionOf(s)] || "Sentence building";
+  if(sessionLocation(s)!=="webapp" || s.id==="J01")return sessionTitle(s);
+  return titleForPath(s,s.variants?versionOf(s):"both");
 }
-const SAFE_SESSION_FOCUS = {
-  "G07|full":"Put the parts of a short introduction in order.",
-  "G06|short_next":"Use の to join two nouns, such as a person and their family."
-};
 
-/* Final check of everything rendered for a session or the lesson opened from it. */
-const SENTENCE_INLINE = new Set(["SPAN","B","STRONG","I","EM","SMALL","CODE","BR","SUP","SUB"]);
-function contentText(nodes){
-  let main = "", romaji = "";
-  function rec(n, inRomaji){
-    if (n.nodeType === 3){ if (inRomaji) romaji += n.nodeValue; else main += n.nodeValue; return; }
-    if (n.nodeType !== 1) return;
-    const r = inRomaji || n.classList.contains("romaji-line");
-    if (!inRomaji && r) romaji += " ";
-    n.childNodes.forEach(c => rec(c, r));
-  }
-  nodes.forEach(n => rec(n,false));
-  return {main,romaji};
+/* Avoid adding a full stop after an answer that already ends with punctuation. */
+function endStop(answer){
+  return /[?？!！.。．]\s*$/.test(String(answer==null?"":answer)) ? "" : ".";
 }
-function protectSessionText(root, s){
-  if (!s || s.id === "J01" || sessionLocation(s) !== "webapp") return;
-  const path=s.variants ? versionOf(s) : "both";
-  const pending=pendingSentences(s,path).filter(a => (a.answer || []).length > 1);
-  if (!pending.length) return;
-  const leaks = (text, breakdown) => sentenceRanges(text,pending,breakdown).length > 0;
-  const hiddenHtml='<span class="muted" data-hidden-sentence>' + esc(HIDDEN_SENTENCE) + '</span>';
-
-  function segment(parent,nodes){
-    if (!nodes.length) return;
-    const c=contentText(nodes);
-    const lessonBreakdown=parent.classList && parent.classList.contains("lesson-breakdown");
-    const ranges=sentenceRanges(c.main,pending,false);
-    const br=lessonBreakdown ? sentenceRanges(c.main,pending,true) : [];
-    const rom=leaks(c.romaji,false);
-    if (!ranges.length && !br.length && !rom) return;
-    const holder=document.createElement("span");
-    nodes[0].before(holder);
-    nodes.forEach(n => holder.appendChild(n));
-    const choice=parent.closest && parent.closest("[data-mc],[data-listen-choice],[data-ml],[data-mr],[data-qc-choice]");
-    if (choice){
-      const siblings=Array.from(choice.parentElement ? choice.parentElement.children : []).filter(e => e.matches("button"));
-      const num=siblings.indexOf(choice)+1;
-      holder.innerHTML='<span data-hidden-sentence>Hidden answer' + (num>0 ? " " + num : "") + ' — build the sentence first</span>';
-      choice.disabled=true;
-    } else if (ranges.length && !br.length){
-      const roman=!parent.closest('[data-type="multiple_choice"],[data-type="listening"],[data-type="match"],[data-qc]');
-      const hasRomaji=!!holder.querySelector(".romaji-line");
-      let remaining=c.main;
-      ranges.slice().reverse().forEach(r => { remaining=remaining.slice(0,r[0])+remaining.slice(r[1]); });
-      if (!sentenceNorm(remaining)) holder.innerHTML=hiddenHtml;
-      else {
-        // Re-render the safe parts so remaining Japanese keeps its reading aid.
-        let html="",at=0;
-        ranges.forEach(r => {
-          if(r[0]>=at){
-            const before=c.main.slice(at,r[0]);
-            html += roman && hasRomaji ? (view.name==="lesson" ? ljt(DATA.lessons[view.lessonId],before) : jt(before,false)) : qjt(before);
-            html += hiddenHtml;
-          }
-          let end=r[1];
-          while(end<c.main.length && /[。？！?!]/.test(c.main[end])) end++;
-          at=Math.max(at,end);
-        });
-        const tail=c.main.slice(at);
-        html += roman && hasRomaji ? (view.name==="lesson" ? ljt(DATA.lessons[view.lessonId],tail) : jt(tail,false)) : qjt(tail);
-        holder.innerHTML=html;
+function cleanFeedbackPunctuation(root){
+  root.querySelectorAll(".feedback").forEach(el=>{
+    const walker=document.createTreeWalker(el,NodeFilter.SHOW_TEXT);
+    const nodes=[];
+    while(walker.nextNode())nodes.push(walker.currentNode);
+    let previous="";
+    nodes.forEach(n=>{
+      let out="";
+      for(const ch of n.nodeValue){
+        if(ch==="." && /[?？!！]\s*$/.test(previous))continue;
+        out+=ch;
+        previous+=ch;
       }
-    } else holder.innerHTML=hiddenHtml;
-    const prompt=parent.closest && parent.closest(".prompt");
-    if(prompt){
-      const box=prompt.closest("[data-activity],[data-qc]");
-      if(box && box.dataset.type !== "sentence_build" && box.dataset.type !== "writing"){
-        box.querySelectorAll("[data-mc],[data-listen-choice],[data-ml],[data-mr],[data-qc-choice],[data-speak]").forEach(b => { b.disabled=true; });
-        if(!box.querySelector("[data-hidden-note]")) prompt.insertAdjacentHTML("afterend", '<p class="small muted" data-hidden-note>Build the sentence in the puzzle first. Then come back to this question.</p>');
-      }
-    }
-  }
-
-  function walk(el){
-    if (el.matches("[data-sb-pool],[data-sb-answer],textarea,script,style,#timer-box")) return;
-    if (el.matches(".lesson-example")){
-      const c=contentText([el]);
-      const bd=el.querySelector(".lesson-breakdown");
-      if(leaks(c.main,false) || leaks(c.romaji,false) || (bd && leaks(bd.textContent,true))){
-        el.innerHTML=hiddenHtml;
-        return;
-      }
-    }
-    if (el.matches(".flashcard")){
-      const face=el.querySelector(".face");
-      if(face) walk(face);
-      return;
-    }
-    if (el.matches("[data-listen]")){
-      const act=el.closest("[data-activity]");
-      const st=player && act && player.acts[+act.dataset.activity];
-      const it=st && st.a.items && st.a.items[+el.dataset.listen];
-      if(it && leaks(it.speak,false)){
-        el.querySelectorAll("[data-speak],[data-listen-choice]").forEach(b => { b.disabled=true; });
-        el.insertAdjacentHTML("beforeend", '<p class="small muted" data-hidden-note>Build the sentence in the puzzle first. Then come back to this question.</p>');
-      }
-    }
-    if (el.tagName==="H1"){
-      // Preserve the session code.
-      const nodes=Array.from(el.childNodes).filter(n => !(n.nodeType===1 && n.classList.contains("sid")));
-      segment(el,nodes);
-      return;
-    }
-    let group=[];
-    const flush=()=>{ if(group.length){ const g=group; group=[]; segment(el,g); } };
-    Array.from(el.childNodes).forEach(n => {
-      if(n.nodeType===3 || (n.nodeType===1 && SENTENCE_INLINE.has(n.tagName))){
-        group.push(n);
-      } else {
-        flush();
-        if(n.nodeType===1) walk(n);
-      }
-    });
-    flush();
-  }
-  walk(root);
-  root.querySelectorAll("[aria-label],[title],[placeholder]").forEach(el => {
-    if(el.closest("[data-sb-pool],[data-sb-answer]")) return;
-    ["aria-label","title","placeholder"].forEach(attr => {
-      if(el.hasAttribute(attr) && leaks(el.getAttribute(attr),false)) el.setAttribute(attr,HIDDEN_SENTENCE);
+      if(out!==n.nodeValue)n.nodeValue=out;
     });
   });
-}
-function sentenceLessonSession(){
-  if(view.name!=="lesson" || !lessonReturn || !lessonReturn.view || lessonReturn.view.name!=="session") return null;
-  return BY_ID[lessonReturn.view.id] || null;
 }
 
 function latestJ01(){
@@ -1651,7 +1564,7 @@ function rememberView(){
 /* Web session steps follow the activities that are actually shown, in the same order. */
 function sessionSteps(s, v){
   if (sessionLocation(s) !== "webapp" || s.id === "J01") return v.steps || [];
-  const acts = v.activities || [];
+  const acts = orderedActivityIndices(s,v).map(i => v.activities[i]);
   if (!acts.length) return v.steps || [];
   const steps = [];
   acts.forEach((a, idx) => {
@@ -1825,7 +1738,7 @@ function renderLesson(){
         h += '<button class="choice' + cls + '" data-qc-choice="' + ci + '"' + (ans != null ? " disabled" : "") + '>' + qjt(c) + '</button>';
       });
       h += '</div>';
-      if (ans != null) h += '<div class="feedback ' + (ans === q.answer ? "ok" : "bad") + '">' + (ans === q.answer ? "Correct!" : "Good try! The answer is " + ljt(L, q.answer) + ".") + ' ' + ljt(L, q.explanation || "") + '</div>';
+      if (ans != null) h += '<div class="feedback ' + (ans === q.answer ? "ok" : "bad") + '">' + (ans === q.answer ? "Correct!" : "Good try! The answer is " + ljt(L, q.answer) + endStop(q.answer)) + ' ' + ljt(L, q.explanation || "") + '</div>';
       h += '</div>';
     });
     if (Object.keys(lessonAnswers).some(k => k.indexOf(L.id + "|") === 0)) h += '<p><button class="btn small" data-qc-reset="' + esc(L.id) + '">Try the quick check again</button></p>';
@@ -2011,19 +1924,7 @@ function initActivity(a){
   if (a.type === "writing"){ st.text = ""; st.show = false; st.note = false; }
   return st;
 }
-function activityPrompt(a, fallback){
-  const text = a.prompt || fallback || "";
-  const s = player && BY_ID[player.id];
-  if (s && sessionLocation(s) === "webapp" && pendingSentences(s, s.variants ? versionOf(s) : "both").some(p => (p.answer || []).length === 1 && revealsSentence(text, p))) return fallback || "Read the question and choose an answer.";
-  return text;
-}
-function flashcardHidesSentence(c){
-  const s = player && BY_ID[player.id];
-  if (!s || sessionLocation(s) !== "webapp") return false;
-  const path = currentSessionPath();
-  // Only mask a whole multi-part sentence; single vocabulary cards remain available for practice.
-  return pendingSentences(s, path).some(a => (a.answer || []).length > 1 && (revealsSentence(c.front, a) || revealsSentence(c.back, a)));
-}
+function activityPrompt(a, fallback){ return a.prompt || fallback || ""; }
 function activityHtml(st, idx){
   const a = st.a;
   let h = '<div class="activity" data-activity="' + idx + '" data-type="' + a.type + '">';
@@ -2042,7 +1943,7 @@ function activityHtml(st, idx){
       h += '<button class="choice' + cls + '" data-mc="' + ci + '">' + qjt(c) + '</button>';
     });
     h += '</div>';
-    if (st.checked) h += st.sel === a.answer ? '<div class="feedback ok">Correct!</div>' : '<div class="feedback bad">Good try! The answer is ' + jt(a.answer) + '.</div><button class="btn small" data-mc-retry style="margin-top:6px">Try again</button>';
+    if (st.checked) h += st.sel === a.answer ? '<div class="feedback ok">Correct!</div>' : '<div class="feedback bad">Good try! The answer is ' + jt(a.answer) + endStop(a.answer) + '</div><button class="btn small" data-mc-retry style="margin-top:6px">Try again</button>';
   } else if (a.type === "listening"){
     h += '<div class="prompt">' + qjt(activityPrompt(a, "Listen and choose.")) + '</div>' + listeningBanner();
     a.items.forEach((it, ii) => {
@@ -2060,7 +1961,7 @@ function activityHtml(st, idx){
         h += '<button class="choice' + cls + '" data-listen-choice="' + ci + '">' + qjt(c) + '</button>';
       });
       h += '</div>';
-      if (ist.checked) h += ist.sel === it.answer ? '<div class="feedback ok">Correct!</div>' : '<div class="feedback bad">Good try! The answer is ' + jt(it.answer) + '.</div>';
+      if (ist.checked) h += ist.sel === it.answer ? '<div class="feedback ok">Correct!</div>' : '<div class="feedback bad">Good try! The answer is ' + jt(it.answer) + endStop(it.answer) + '</div>';
       h += '</div>';
     });
   } else if (a.type === "match"){
@@ -2081,10 +1982,10 @@ function activityHtml(st, idx){
   } else if (a.type === "flashcards"){
     const ci = st.order[st.i];
     const c = a.cards[ci];
-    h += '<button class="flashcard" data-flip aria-label="Flip card"><span class="face' + (JA_RE.test(st.flipped ? c.back : c.front) ? " ja" : "") + '">' + (flashcardHidesSentence(c) ? (st.flipped ? "This sentence is in the sentence-building puzzle below. Its meaning is also hidden until you build it." : "This sentence is in the sentence-building puzzle below. Practise this card after you build it.") : (st.flipped ? jt(c.back) : qjt(c.front))) + '</span><span class="hint">Tap to flip · ' + (st.flipped ? "back" : "front") + '</span></button>';
+    h += '<button class="flashcard" data-flip aria-label="Flip card"><span class="face' + (JA_RE.test(st.flipped ? c.back : c.front) ? " ja" : "") + '">' + (st.flipped ? jt(c.back) : qjt(c.front)) + '</span><span class="hint">Tap to flip · ' + (st.flipped ? "back" : "front") + '</span></button>';
     h += '<div class="row" style="margin-top:10px;justify-content:center"><button class="btn" data-fc-prev' + (st.i === 0 ? " disabled" : "") + '>← Previous</button><span class="muted">' + (st.i+1) + ' / ' + a.cards.length + '</span><button class="btn" data-fc-next' + (st.i >= a.cards.length - 1 ? " disabled" : "") + '>Next →</button><button class="btn small" data-fc-shuffle>Shuffle</button></div>';
   } else if (a.type === "sentence_build"){
-    h += '<div class="prompt">' + qjt(st.checked !== true && revealsSentence(a.prompt || "", a) ? "Put the tiles in order to build the sentence." : (a.prompt || "Build the sentence.")) + '</div>';
+    h += '<div class="prompt">' + qjt(revealsSentence(a.prompt || "", a) ? "Put the tiles in order to build the sentence." : (a.prompt || "Build the sentence.")) + '</div>';
     h += '<div class="tiles answer" data-sb-answer>' + st.built.map((ti, bi) => '<button class="tile" data-sb-back="' + bi + '">' + qjt(a.tiles[ti]) + '</button>').join("") + '</div>';
     h += '<p class="small muted">Tap tiles to build. Tap a placed tile to put it back.</p>';
     h += '<div class="tiles" data-sb-pool>' + st.pool.map(ti => '<button class="tile' + (st.built.indexOf(ti) >= 0 ? " used" : "") + '" data-sb-tile="' + ti + '"' + (st.built.indexOf(ti) >= 0 ? " disabled" : "") + '>' + qjt(a.tiles[ti]) + '</button>').join("") + '</div>';
@@ -2147,13 +2048,11 @@ function renderSession(){
   if (s.variants && isTicked(id) && state.tickPaths[id] && state.tickPaths[id] !== currentPath(s.track)) h += '<p class="small muted">This ticked session keeps the version it was done with.</p>';
   if (s.track === "variety") h += '<p class="prompt">Duolingo Japanese for 20 minutes.</p>';
   else if (v.focus){
-    const hidden = sessionLocation(s) === "webapp" && hidesSentence(s, v.focus);
-    const focus = hidden && SAFE_SESSION_FOCUS[s.id + "|" + versionOf(s)] ? SAFE_SESSION_FOCUS[s.id + "|" + versionOf(s)] : v.focus;
-    h += '<p class="prompt">' + qjt(focus) + '</p>';
+    if (!sessionPuzzlesRevealedBy(s,v,v.focus).length) h += '<p class="prompt">' + qjt(v.focus) + '</p>';
   }
   h += learnButtonHtml(s);
   if (s.track === "variety") h += '<h3>Steps</h3><ol><li>Open Duolingo Japanese (free version).</li><li>Work for 20 minutes.</li><li>Tick the session. Duolingo does not tick it for you.</li></ol>';
-  else if (sessionSteps(s, v).length) h += '<h3>Steps</h3><ol data-session-steps>' + sessionSteps(s, v).map(x => '<li>' + qjt(sessionLocation(s) === "webapp" && hidesSentence(s, x) ? "Build the sentence from the tiles." : x) + '</li>').join("") + '</ol>';
+  else if (sessionSteps(s, v).length) h += '<h3>Steps</h3><ol data-session-steps>' + sessionSteps(s, v).map(x => '<li>' + qjt(x) + '</li>').join("") + '</ol>';
   h += '<div id="timer-box">' + timerHtml() + '</div>';
   if (s.track === "variety"){
     const A = (s.choice && s.choice.A) || {};
@@ -2162,7 +2061,14 @@ function renderSession(){
     h += '<p><a class="btn teal" href="' + esc(A.url || (DATA.links && DATA.links.duolingo) || "https://www.duolingo.com/") + '" target="_blank" rel="noopener">Open Duolingo</a></p>';
     h += '<p class="small muted">Tick this session yourself after 20 minutes. Duolingo does not tick it for you.</p></div>';
   }
-  player.acts.forEach((st, i) => { h += activityHtml(st, i); });
+  const displayOrder=orderedActivityIndices(s,v);
+  const focusPuzzles=sessionPuzzlesRevealedBy(s,v,v.focus || "");
+  let focusAfter=-1;
+  displayOrder.forEach(i => { if(focusPuzzles.includes(i)) focusAfter=i; });
+  displayOrder.forEach(i => {
+    h += activityHtml(player.acts[i], i);
+    if(i===focusAfter) h += '<div class="activity" data-moved-focus><div class="tag">Remember</div><p class="prompt">' + qjt(v.focus) + '</p></div>';
+  });
   if (sessionLocation(s) === "webapp") h += redoButtonHtml(id);
   h += tickHtml(id);
   h += afterSessionHtml(id);
@@ -2188,9 +2094,6 @@ document.addEventListener("click", function(ev){
     const L = DATA.lessons[view.lessonId];
     const i = Number(t.dataset.lessonSpeak);
     const ex = L && L.steps.find(st => st.kind === "examples").examples[i];
-    const lessonSession=sentenceLessonSession();
-    const blocked=ex && lessonSession && sessionLocation(lessonSession)==="webapp" && pendingSentences(lessonSession,lessonSession.variants ? versionOf(lessonSession) : "both").some(a => (a.answer||[]).length>1 && revealsSentence(ex.speak || ex.japanese,a));
-    if(blocked) return;
     const ok = ex ? speakJa(ex.speak || ex.japanese) : false;
     if (!ok){ lessonNotes[i] = true; rerenderKeepScroll(); }
     return;
@@ -2266,8 +2169,6 @@ document.addEventListener("click", function(ev){
     if (t.hasAttribute("data-mc-retry")){ st.sel = null; st.checked = false; rerenderKeepScroll(); return; }
     if (t.dataset.speak != null){
       const ii = +t.dataset.speak; const it = a.items[ii];
-      const listenSession=BY_ID[player.id];
-      if(listenSession && pendingSentences(listenSession,currentSessionPath()).some(q => (q.answer||[]).length>1 && revealsSentence(it.speak,q))) return;
       const play = status => {
         if (status === "yes" && speakJa(it.speak)) { st.items[ii].note = false; st.items[ii].heard = true; return; }
         st.items[ii].note = true; st.items[ii].noAudio = true;
